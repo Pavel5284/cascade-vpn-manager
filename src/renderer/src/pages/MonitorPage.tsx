@@ -1,0 +1,126 @@
+import React from 'react';
+import {
+  Box, Grid, Paper, Stack, Table, TableBody, TableCell, TableContainer, TableHead, TableRow, Typography
+} from '@mui/material';
+import { Activity, AlertTriangle, CheckCircle2, CircleHelp, CircleX, RefreshCw } from 'lucide-react';
+import type { CoverAutoStatus, ServerHealthReport, ServerMetrics, ServerRecord } from '@shared/types';
+import type { useAppStore } from '../store/useAppStore';
+import { ActionButton, EmptyState, Notice, PageHeading, SectionCard } from '../ui';
+import { fmtDate } from '../format';
+
+export function MonitorPage({ check, servers, health, resources, resourcesLoading, coverAuto, onCheck, onHealthCheck, onRefreshResources, onRefreshCoverAuto, busy }: {
+  check: ReturnType<typeof useAppStore.getState>['linkCheck']; servers: ServerRecord[]; health: ServerHealthReport | null;
+  resources: ServerMetrics[] | null; resourcesLoading: boolean; coverAuto: CoverAutoStatus | null;
+  onCheck: () => void; onHealthCheck: () => void; onRefreshResources: () => void; onRefreshCoverAuto: () => void; busy: boolean;
+}) {
+  const rows = resources ?? health?.servers ?? [];
+  return <>
+    <PageHeading eyebrow="Сетевая диагностика" title="Мониторинг" description="Проверка узлов, контроль каналов и диагностика точки отказа."
+      actions={<ActionButton variant="contained" action="connectivity" onClick={onCheck} startIcon={<RefreshCw size={15} />} disabled={servers.length === 0}>Проверить связность</ActionButton>} />
+
+    <Grid container spacing={2} sx={{ mb: 2.5 }}>
+      <Grid size={{ xs: 12, sm: 4 }}><Metric label="Последняя проверка" value={check ? fmtDate(check.checkedAt) : 'Нет данных'} /></Grid>
+      <Grid size={{ xs: 12, sm: 4 }}><Metric label="Успешно" value={check ? `${check.results.filter((r) => r.ok).length} / ${check.results.length}` : '—'} /></Grid>
+      <Grid size={{ xs: 12, sm: 4 }}><Metric label="Потери пакетов" value={check ? `${Math.round(check.results.filter((r) => r.lossPct !== undefined).reduce((a, r) => a + (r.lossPct ?? 0), 0) / Math.max(1, check.results.filter((r) => r.lossPct !== undefined).length))}%` : '—'} /></Grid>
+    </Grid>
+
+    <SectionCard title="Ресурсы серверов" subtitle={`CPU, память, диск, аптайм и сервисы · ${rows.length ? fmtDate(rows[0]?.checkedAt) : 'ожидание опроса'}`}
+      action={<Stack direction="row" spacing={1}><ActionButton variant="outlined" size="small" loading={resourcesLoading} onClick={onRefreshResources} startIcon={<RefreshCw size={14} />} disabled={!servers.length}>Обновить</ActionButton><ActionButton variant="text" size="small" action="health" onClick={onHealthCheck} startIcon={<Activity size={14} />} disabled={!servers.length}>Полная проверка</ActionButton></Stack>}
+      sx={{ mb: 2 }}>
+      {rows.length ? <TableContainer>
+        <Table size="small">
+          <TableHead><TableRow>
+            <TableCell>Сервер</TableCell><TableCell>CPU</TableCell><TableCell>Память</TableCell><TableCell>Диск (/)</TableCell><TableCell>Аптайм</TableCell><TableCell>Сервисы</TableCell>
+          </TableRow></TableHead>
+          <TableBody>
+            {rows.map((item) => <TableRow key={item.serverId} hover>
+              <TableCell><Typography variant="body2" sx={{ fontWeight: 600 }}>{item.role} · {item.host}</Typography>
+                {item.hostname && <Typography variant="caption" color="text.secondary">{item.hostname}{item.machineId ? ` · id ${item.machineId}` : ''}</Typography>}
+              </TableCell>
+              <TableCell>{item.ok ? `${item.cpuLoadPct ?? 0}% / ${item.cpuCores ?? '—'} яд.` : '—'}</TableCell>
+              <TableCell>{item.ok ? `${item.memUsedPct ?? 0}% из ${item.memTotalMb ?? '—'} МБ` : '—'}</TableCell>
+              <TableCell>
+                {item.ok ? <>
+                  <Typography variant="body2">{item.diskUsedPct ?? 0}% занято</Typography>
+                  <Typography variant="caption" color="text.secondary">
+                    {item.diskFreeGb !== undefined ? `${fmtGb(item.diskFreeGb)} свободно` : 'свободный объём неизвестен'}
+                    {item.diskTotalGb !== undefined ? ` из ${fmtGb(item.diskTotalGb)}` : ''}
+                  </Typography>
+                </> : '—'}
+              </TableCell>
+              <TableCell>{item.ok ? `${item.uptimeHours ?? 0} ч` : '—'}</TableCell>
+              <TableCell>
+                <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center' }}>
+                  <Box component="span" sx={{ display: 'inline-flex', color: item.ok ? 'success.main' : 'error.main' }}>{item.ok ? <CheckCircle2 size={15} /> : <CircleX size={15} />}</Box>
+                  <Typography variant="body2" color={item.ok ? 'success.main' : 'error.main'}>{item.ok ? 'SSH OK' : item.error || 'нет данных'}</Typography>
+                </Stack>
+                <Typography variant="caption" color="text.secondary">{item.services || item.loadAverage || ''}</Typography>
+              </TableCell>
+            </TableRow>)}
+          </TableBody>
+        </Table>
+      </TableContainer> : <Typography variant="body2" color="text.secondary">Опрос серверов ещё не выполнялся — откройте страницу или нажмите «Обновить».</Typography>}
+
+      {health && <Stack spacing={1.5} sx={{ mt: 2 }}>
+        <Notice severity={health.ok ? 'success' : 'warning'}>Сводка полной проверки · {fmtDate(health.checkedAt)}. {health.verdict}</Notice>
+        {health.flow && <Notice severity={health.flow.ok ? 'success' : 'error'}>Поток данных MAIN → AUX: {health.flow.detail}</Notice>}
+        {health.clientFlow && <Notice severity={health.clientFlow.ok ? 'success' : 'error'}>Клиент → MAIN → AUX (Reality E2E): {health.clientFlow.detail}</Notice>}
+        {health.recoveryNote && <Notice severity="info">Авто-восстановление: {health.recoveryNote}</Notice>}
+      </Stack>}
+    </SectionCard>
+
+    {check ? <Stack spacing={2}>
+      <Notice severity={check.results.every((r) => r.ok) ? 'success' : 'warning'}>Вердикт диагностики: {check.verdict}</Notice>
+      <SectionCard title="Результаты проверок" subtitle="Проверка с компьютера пользователя и по SSH с MAIN/AUX" action={<Box sx={{ color: 'text.secondary' }}><Activity size={20} /></Box>}>
+        <TableContainer>
+          <Table size="small">
+            <TableHead><TableRow>
+              <TableCell>Направление</TableCell><TableCell>Тип</TableCell><TableCell>RTT</TableCell><TableCell>Потери</TableCell><TableCell>Статус</TableCell>
+            </TableRow></TableHead>
+            <TableBody>
+              {check.results.map((result, index) => <TableRow key={index} hover>
+                <TableCell>{result.target}</TableCell>
+                <TableCell>{result.kind === 'client-e2e' ? 'E2E' : result.kind === 'reality-handshake' ? 'TLS/SNI' : result.kind.toUpperCase()}</TableCell>
+                <TableCell>{result.rttMs !== undefined ? `${result.rttMs} мс` : '—'}</TableCell>
+                <TableCell>{result.lossPct !== undefined ? `${result.lossPct}%` : '—'}</TableCell>
+                <TableCell>
+                  <Typography variant="body2" color={result.ok ? 'success.main' : 'error.main'}>{result.ok ? 'Успешно' : 'Ошибка'}</Typography>
+                  <Typography variant="caption" color="text.secondary">{result.detail}</Typography>
+                </TableCell>
+              </TableRow>)}
+            </TableBody>
+          </Table>
+        </TableContainer>
+      </SectionCard>
+    </Stack> : <EmptyState icon={<Activity size={26} />} title="Проверка ещё не выполнялась" text="Кнопка запускает ICMP, TCP и явные SSH-проверки. Порт SSH не опрашивается в фоне, чтобы не провоцировать fail2ban." action={<ActionButton variant="contained" action="connectivity" onClick={onCheck} startIcon={<RefreshCw size={15} />} disabled={!servers.length}>Запустить проверку</ActionButton>} />}
+
+    {coverAuto?.installed && <SectionCard title="История замен SNI / cover target" subtitle={`Агент на MAIN · v${coverAuto.agentVersion || '?'} · сейчас ${coverAuto.currentTarget || '—'} · исходный ${coverAuto.originalTarget || '—'} · ${coverAuto.active ? 'активен' : 'остановлен'}`}
+      action={<ActionButton variant="outlined" size="small" action="cover-auto-refresh" onClick={onRefreshCoverAuto} startIcon={<RefreshCw size={14} />}>Обновить</ActionButton>} sx={{ mt: 2 }}>
+      {coverAuto.events.length ? <TableContainer>
+        <Table size="small">
+          <TableHead><TableRow><TableCell>Время</TableCell><TableCell>Было</TableCell><TableCell>Стало</TableCell><TableCell>Результат</TableCell><TableCell>Причина</TableCell></TableRow></TableHead>
+          <TableBody>
+            {coverAuto.events.map((event, index) => <TableRow key={index} hover>
+              <TableCell>{fmtDate(event.ts)}</TableCell><TableCell>{event.from || '—'}</TableCell><TableCell>{event.to || '—'}</TableCell>
+              <TableCell>{event.action === 'rollback' ? 'откат' : event.action === 'switch' ? 'замена' : event.action === 'result' ? (event.ok ? 'восстановлено' : 'не помогло') : 'пропуск'}</TableCell>
+              <TableCell><Typography variant="caption" color="text.secondary">{event.reason}</Typography></TableCell>
+            </TableRow>)}
+          </TableBody>
+        </Table>
+      </TableContainer> : <Typography variant="body2" color="text.secondary">Пока замен не было.</Typography>}
+    </SectionCard>}
+
+    <Notice severity="info" sx={{ mt: 2 }}>Сквозная E2E-проверка выполняется на MAIN с сохранёнными ключами клиента: она подтверждает Reality-аутентификацию и выход через AUX, но не проверяет локальный клиент и сеть пользователя.</Notice>
+  </>;
+}
+
+function Metric({ label, value }: { label: string; value: React.ReactNode }) {
+  return <Paper sx={{ p: 2 }}>
+    <Typography variant="body2" color="text.secondary">{label}</Typography>
+    <Typography variant="h6">{value}</Typography>
+  </Paper>;
+}
+
+function fmtGb(value?: number) {
+  return value === undefined ? '—' : `${value.toLocaleString('ru-RU', { maximumFractionDigits: 1 })} ГБ`;
+}

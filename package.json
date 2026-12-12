@@ -1,0 +1,94 @@
+{
+  "name": "cascade-vpn-manager",
+  "version": "0.1.51",
+  "private": true,
+  "description": "Десктопное приложение для управления двухузловым каскадом Xray / 3x-ui",
+  "main": "out/main/index.js",
+  "scripts": {
+    "dev": "npm run ensure:electron && electron-vite dev",
+    "build": "npm run typecheck && electron-vite build",
+    "preview": "npm run ensure:electron && electron-vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "format": "prettier --write .",
+    "dist": "npm run build && npm run ensure:electron && electron-builder",
+    "dist:win": "npm run build && npm run ensure:electron && electron-builder --win nsis",
+    "dist:linux": "npm run build && npm run ensure:electron && electron-builder --linux AppImage deb",
+    "dist:mac": "npm run build && npm run ensure:electron && electron-builder --mac dmg zip",
+    "typecheck": "tsc --noEmit",
+    "ensure:electron": "npx --no-install install-electron --no"
+  },
+  "dependencies": {
+    "@emotion/react": "^11.14.0",
+    "@emotion/styled": "^11.14.1",
+    "@fontsource/roboto": "^5.3.1",
+    "@mui/material": "^9.6.0",
+    "lucide-react": "^0.468.0",
+    "qrcode": "^1.5.4",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "ssh2": "^1.16.0",
+    "zod": "^3.25.76",
+    "zustand": "^5.0.8"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/qrcode": "^1.5.5",
+    "@types/react": "^19.2.16",
+    "@types/react-dom": "^19.2.3",
+    "@types/ssh2": "^1.15.5",
+    "@vitejs/plugin-react": "^6.3.1",
+    "electron": "^45.6.1",
+    "electron-builder": "^26.0.12",
+    "electron-vite": "^6.0.0",
+    "prettier": "^3.6.2",
+    "typescript": "^5.9.2",
+    "vite": "^8.4.1",
+    "vitest": "^4.1.8"
+  },
+  "build": {
+    "appId": "ru.cascade.vpnmanager",
+    "productName": "Cascade VPN Manager",
+    "asar": true,
+    "npmRebuild": false,
+    "files": [
+      "out/**/*",
+      "package.json"
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    },
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "category": "Network"
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}

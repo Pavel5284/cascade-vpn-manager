@@ -1,25 +1,62 @@
 import { describe, expect, it } from 'vitest';
-import { buildMainRouting, explainDomain } from '../../src/main/builders/mainRouting';
-import { buildAuxXrayConfig, buildAuxConfigApplyScript, replaceAuxInboundSni, serializeXrayConfig } from '../../src/main/builders/xrayAux';
-import { buildVlessShareLink } from '../../src/main/builders/shareLink';
-import { assertManagedInboundCompatible, buildClientInbound, replaceAuxOutboundSni, replaceManagedClientInboundSni, replaceManagedClientInboundTarget, verifyAssembledMainConfig } from '../../src/main/builders/mainCascade';
-import { buildSniProbeScript, parseSniProbeOutput } from '../../src/main/builders/sniProbe';
-import { buildFail2banConfig, buildHardeningScript, buildSshHardeningConfig, buildSysctlConfig } from '../../src/main/builders/hardening';
-import { buildEnsureSwapScript } from '../../src/main/builders/swap';
-import { buildAuxAllowNewMainScript, buildAuxFirewallVerificationScript, buildAuxRemoveStaleMainScript, buildMainClientFirewallApplyScript, buildMainClientFirewallRollbackScript, buildMainClientFirewallVerificationScript } from '../../src/main/builders/ufw';
-import { buildMainCascadeE2eScript } from '../../src/main/builders/mainE2e';
-import { expandIpv4Range } from '../../src/main/services/sniScanner';
-import { COVER_AUTO_DIR, buildCoverAutoAgentScript, buildCoverAutoConfig, buildCoverAutoEventScript, buildCoverAutoInstallScript, buildCoverAutoProbeScripts, buildCoverPoolBody, buildCoverPoolSyncScript } from '../../src/main/builders/coverAuto';
-import { mergeMainTemplate, resolveManagedClientBaselineFlow, restoreStage3DnsBaseline } from '../../src/main/builders/mainCascade';
-import { assessVpsResources } from '../../src/main/builders/resourceAssessment';
-import { DEFAULT_CASCADE_SETTINGS, resolveCoverTargetCandidates } from '../../src/shared/types';
+import { buildMainRouting, explainDomain } from '@main/builders/mainRouting';
+import {
+  buildAuxXrayConfig,
+  buildAuxConfigApplyScript,
+  replaceAuxInboundSni,
+  serializeXrayConfig,
+} from '@main/builders/xrayAux';
+import { buildVlessShareLink } from '@main/builders/shareLink';
+import {
+  assertManagedInboundCompatible,
+  buildClientInbound,
+  replaceAuxOutboundSni,
+  replaceManagedClientInboundSni,
+  replaceManagedClientInboundTarget,
+  verifyAssembledMainConfig,
+} from '@main/builders/mainCascade';
+import { buildSniProbeScript, parseSniProbeOutput } from '@main/builders/sniProbe';
+import {
+  buildFail2banConfig,
+  buildHardeningScript,
+  buildSshHardeningConfig,
+  buildSysctlConfig,
+} from '@main/builders/hardening';
+import { buildEnsureSwapScript } from '@main/builders/swap';
+import {
+  buildAuxAllowNewMainScript,
+  buildAuxFirewallVerificationScript,
+  buildAuxRemoveStaleMainScript,
+  buildMainClientFirewallApplyScript,
+  buildMainClientFirewallRollbackScript,
+  buildMainClientFirewallVerificationScript,
+} from '@main/builders/ufw';
+import { buildMainCascadeE2eScript } from '@main/builders/mainE2e';
+import { expandIpv4Range } from '@main/services/sniScanner';
+import {
+  COVER_AUTO_DIR,
+  buildCoverAutoAgentScript,
+  buildCoverAutoConfig,
+  buildCoverAutoEventScript,
+  buildCoverAutoInstallScript,
+  buildCoverAutoProbeScripts,
+  buildCoverPoolBody,
+  buildCoverPoolSyncScript,
+} from '@main/builders/coverAuto';
+import {
+  mergeMainTemplate,
+  resolveManagedClientBaselineFlow,
+  restoreStage3DnsBaseline,
+} from '@main/builders/mainCascade';
+import { assessVpsResources } from '@main/builders/resourceAssessment';
+import { DEFAULT_CASCADE_SETTINGS, resolveCoverTargetCandidates } from '@shared/types';
 
 describe('MAIN routing builder', () => {
   it('preserves security and routing priority', () => {
     const value = buildMainRouting({
       ...DEFAULT_CASCADE_SETTINGS,
       forceAuxDomains: ['special.ru'],
-      forceDirectDomains: ['vk.com']
+      forceDirectDomains: ['vk.com'],
     });
     const rules = value.rules as Array<Record<string, unknown>>;
     expect(value.domainStrategy).toBe('IPIfNonMatch');
@@ -29,7 +66,9 @@ describe('MAIN routing builder', () => {
     expect(rules[3]).toMatchObject({ network: 'udp', port: '53', outboundTag: 'direct' });
     expect(rules[4]).toMatchObject({ network: 'tcp', port: '53', outboundTag: 'direct' });
     expect(rules[5]).toMatchObject({ domain: ['domain:special.ru'], outboundTag: 'aux' });
-    expect(rules).toContainEqual(expect.objectContaining({ domain: ['geosite:located-in-ru'], outboundTag: 'direct' }));
+    expect(rules).toContainEqual(
+      expect.objectContaining({ domain: ['geosite:located-in-ru'], outboundTag: 'direct' }),
+    );
     expect(rules.at(-1)).toMatchObject({ network: 'tcp,udp', outboundTag: 'aux' });
   });
 
@@ -43,26 +82,57 @@ describe('MAIN routing builder', () => {
 
 describe('MAIN client inbound builder', () => {
   it('keeps sniffed domains for routing only, like the working deployment', () => {
-    const inbound = buildClientInbound({ port: 443, uuid: 'client-uuid', privateKey: 'private', shortId: 'a1b2c3d4', sni: 'timeweb.com' });
-    expect(inbound.sniffing).toMatchObject({ enabled: true, destOverride: ['http', 'tls', 'quic'], routeOnly: true });
+    const inbound = buildClientInbound({
+      port: 443,
+      uuid: 'client-uuid',
+      privateKey: 'private',
+      shortId: 'a1b2c3d4',
+      sni: 'timeweb.com',
+    });
+    expect(inbound.sniffing).toMatchObject({
+      enabled: true,
+      destOverride: ['http', 'tls', 'quic'],
+      routeOnly: true,
+    });
     expect(inbound.streamSettings).toMatchObject({ network: 'tcp', security: 'reality' });
   });
 });
 
 describe('AUX Xray builder', () => {
   it('uses REALITY target and does not expose secrets in a second section', () => {
-    const config = buildAuxXrayConfig({ uuid: '11111111-1111-4111-8111-111111111111', port: 443, sni: 'www.microsoft.com', privateKey: 'PRIVATE_TEST_KEY', shortId: 'a1b2c3d4' });
+    const config = buildAuxXrayConfig({
+      uuid: '11111111-1111-4111-8111-111111111111',
+      port: 443,
+      sni: 'www.microsoft.com',
+      privateKey: 'PRIVATE_TEST_KEY',
+      shortId: 'a1b2c3d4',
+    });
     const inbound = (config.inbounds as Array<Record<string, any>>)[0]!;
-    expect(inbound.settings).toMatchObject({ users: [{ id: '11111111-1111-4111-8111-111111111111', flow: 'xtls-rprx-vision' }], decryption: 'none' });
+    expect(inbound.settings).toMatchObject({
+      users: [{ id: '11111111-1111-4111-8111-111111111111', flow: 'xtls-rprx-vision' }],
+      decryption: 'none',
+    });
     expect(inbound.streamSettings).toMatchObject({ method: 'raw', rawSettings: {}, security: 'reality' });
-    expect(inbound.streamSettings.realitySettings).toMatchObject({ target: 'www.microsoft.com:443', serverNames: ['www.microsoft.com'], privateKey: 'PRIVATE_TEST_KEY' });
+    expect(inbound.streamSettings.realitySettings).toMatchObject({
+      target: 'www.microsoft.com:443',
+      serverNames: ['www.microsoft.com'],
+      privateKey: 'PRIVATE_TEST_KEY',
+    });
     expect(serializeXrayConfig(config)).toContain('"target": "www.microsoft.com:443"');
   });
 
   it('transmits the private config through stdin heredoc, not base64 shell arguments', () => {
-    const config = serializeXrayConfig(buildAuxXrayConfig({ uuid: '11111111-1111-4111-8111-111111111111', port: 443, sni: 'www.microsoft.com', privateKey: 'PRIVATE_TEST_KEY', shortId: 'a1b2c3d4' }));
+    const config = serializeXrayConfig(
+      buildAuxXrayConfig({
+        uuid: '11111111-1111-4111-8111-111111111111',
+        port: 443,
+        sni: 'www.microsoft.com',
+        privateKey: 'PRIVATE_TEST_KEY',
+        shortId: 'a1b2c3d4',
+      }),
+    );
     const script = buildAuxConfigApplyScript(config, 443);
-    expect(script).toContain("cat > \"$tmp_config\" <<'CASCADE_AUX_XRAY_CONFIG_EOF_8F31C7'");
+    expect(script).toContain('cat > "$tmp_config" <<\'CASCADE_AUX_XRAY_CONFIG_EOF_8F31C7\'');
     expect(script).toContain('PRIVATE_TEST_KEY');
     expect(script).toContain('chown root:xray "$tmp_config"');
     expect(script).toContain('rm -rf -- "$tmp_config_dir"');
@@ -115,71 +185,153 @@ describe('SNI probe and managed configuration updates', () => {
       'SNI_PROBE_SUCCESS_COUNT=3',
       'SNI_PROBE_ATTEMPT_COUNT=3',
       'SNI_PROBE_EXIT=0',
-      'SNI_PROBE_DIAGNOSTICS='
+      'SNI_PROBE_DIAGNOSTICS=',
     ].join('\n');
-    const result = parseSniProbeOutput({ serverId: 'server-id', serverLabel: 'AUX', sni: 'example.com', output, checkedAt: 123 });
-    expect(result).toMatchObject({ ok: true, tlsVersion: 'TLSv1.3', alpn: 'h2', certificateVerified: true, latencyMs: 84, latencySamplesMs: [81, 84, 90], successCount: 3, attemptCount: 3, checkedAt: 123 });
+    const result = parseSniProbeOutput({
+      serverId: 'server-id',
+      serverLabel: 'AUX',
+      sni: 'example.com',
+      output,
+      checkedAt: 123,
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      tlsVersion: 'TLSv1.3',
+      alpn: 'h2',
+      certificateVerified: true,
+      latencyMs: 84,
+      latencySamplesMs: [81, 84, 90],
+      successCount: 3,
+      attemptCount: 3,
+      checkedAt: 123,
+    });
     const failed = parseSniProbeOutput({
-      serverId: 'server-id', serverLabel: 'MAIN', sni: 'example.com',
-      output: 'SNI_PROBE_DNS=203.0.113.10\nSNI_PROBE_TLS=TLSv1.2\nSNI_PROBE_ALPN=http/1.1\nSNI_PROBE_VERIFY=Verify return code: 62 (hostname mismatch)'
+      serverId: 'server-id',
+      serverLabel: 'MAIN',
+      sni: 'example.com',
+      output:
+        'SNI_PROBE_DNS=203.0.113.10\nSNI_PROBE_TLS=TLSv1.2\nSNI_PROBE_ALPN=http/1.1\nSNI_PROBE_VERIFY=Verify return code: 62 (hostname mismatch)',
     });
     expect(failed.ok).toBe(false);
     expect(failed.message).toContain('TLS 1.3');
     expect(failed.message).toContain('ALPN h2');
     expect(failed.message).toContain('сертификата');
     const intermittent = parseSniProbeOutput({
-      serverId: 'server-id', serverLabel: 'AUX', sni: 'example.com',
+      serverId: 'server-id',
+      serverLabel: 'AUX',
+      sni: 'example.com',
       output: [
-        'SNI_PROBE_DNS=203.0.113.10', 'SNI_PROBE_TLS=TLSv1.3', 'SNI_PROBE_ALPN=h2',
-        'SNI_PROBE_VERIFY=Verify return code: 0 (ok)', 'SNI_PROBE_SUBJECT=CN = example.com',
-        'SNI_PROBE_NOT_AFTER=Dec 31 23:59:59 2027 GMT', 'SNI_PROBE_LATENCY_MS=90',
-        'SNI_PROBE_LATENCY_SAMPLES=81,90,110', 'SNI_PROBE_SUCCESS_COUNT=2',
-        'SNI_PROBE_ATTEMPT_COUNT=3', 'SNI_PROBE_EXIT=0'
-      ].join('\n')
+        'SNI_PROBE_DNS=203.0.113.10',
+        'SNI_PROBE_TLS=TLSv1.3',
+        'SNI_PROBE_ALPN=h2',
+        'SNI_PROBE_VERIFY=Verify return code: 0 (ok)',
+        'SNI_PROBE_SUBJECT=CN = example.com',
+        'SNI_PROBE_NOT_AFTER=Dec 31 23:59:59 2027 GMT',
+        'SNI_PROBE_LATENCY_MS=90',
+        'SNI_PROBE_LATENCY_SAMPLES=81,90,110',
+        'SNI_PROBE_SUCCESS_COUNT=2',
+        'SNI_PROBE_ATTEMPT_COUNT=3',
+        'SNI_PROBE_EXIT=0',
+      ].join('\n'),
     });
     expect(intermittent.ok).toBe(false);
     expect(intermittent.message).toContain('2/3');
   });
 
   it('changes only the managed AUX inbound SNI and preserves its Reality keys', () => {
-    const original = buildAuxXrayConfig({ uuid: 'aux-uuid', port: 443, sni: 'old.example.com', privateKey: 'PRIVATE', shortId: 'a1b2c3d4' });
+    const original = buildAuxXrayConfig({
+      uuid: 'aux-uuid',
+      port: 443,
+      sni: 'old.example.com',
+      privateKey: 'PRIVATE',
+      shortId: 'a1b2c3d4',
+    });
     const changed = replaceAuxInboundSni(original, 'new.example.com');
     const inbound = (changed.inbounds as Array<Record<string, any>>)[0]!;
     expect(inbound.streamSettings.realitySettings).toMatchObject({
-      target: 'new.example.com:443', serverNames: ['new.example.com'], privateKey: 'PRIVATE', shortIds: ['a1b2c3d4']
+      target: 'new.example.com:443',
+      serverNames: ['new.example.com'],
+      privateKey: 'PRIVATE',
+      shortIds: ['a1b2c3d4'],
     });
-    expect((original.inbounds as Array<Record<string, any>>)[0]!.streamSettings.realitySettings.target).toBe('old.example.com:443');
+    expect((original.inbounds as Array<Record<string, any>>)[0]!.streamSettings.realitySettings.target).toBe(
+      'old.example.com:443',
+    );
   });
 
   it('changes only the managed MAIN AUX outbound SNI', () => {
     const original = {
-      outbounds: [{ tag: 'aux', protocol: 'vless', settings: { address: '203.0.113.20', port: 443 },
-        streamSettings: { network: 'raw', security: 'reality', realitySettings: { serverName: 'old.example.com', password: 'PUB', shortId: 'a1b2c3d4', fingerprint: 'chrome' } } }]
+      outbounds: [
+        {
+          tag: 'aux',
+          protocol: 'vless',
+          settings: { address: '203.0.113.20', port: 443 },
+          streamSettings: {
+            network: 'raw',
+            security: 'reality',
+            realitySettings: {
+              serverName: 'old.example.com',
+              password: 'PUB',
+              shortId: 'a1b2c3d4',
+              fingerprint: 'chrome',
+            },
+          },
+        },
+      ],
     };
     const changed = replaceAuxOutboundSni(original, 'new.example.com');
     const outbound = (changed.outbounds as Array<Record<string, any>>)[0]!;
-    expect(outbound.streamSettings.realitySettings).toMatchObject({ serverName: 'new.example.com', password: 'PUB', shortId: 'a1b2c3d4' });
-    expect((original.outbounds as Array<Record<string, any>>)[0]!.streamSettings.realitySettings.serverName).toBe('old.example.com');
+    expect(outbound.streamSettings.realitySettings).toMatchObject({
+      serverName: 'new.example.com',
+      password: 'PUB',
+      shortId: 'a1b2c3d4',
+    });
+    expect(
+      (original.outbounds as Array<Record<string, any>>)[0]!.streamSettings.realitySettings.serverName,
+    ).toBe('old.example.com');
   });
 
   it('changes only the managed MAIN client inbound target and serverNames', () => {
     const original = {
-      remark: 'Cascade VPN Manager', port: 443, protocol: 'vless',
-      streamSettings: { network: 'raw', security: 'reality', realitySettings: { privateKey: 'PRIVATE', target: 'old.example.com:443', serverNames: ['old.example.com'], shortIds: ['a1b2c3d4'] } }
+      remark: 'Cascade VPN Manager',
+      port: 443,
+      protocol: 'vless',
+      streamSettings: {
+        network: 'raw',
+        security: 'reality',
+        realitySettings: {
+          privateKey: 'PRIVATE',
+          target: 'old.example.com:443',
+          serverNames: ['old.example.com'],
+          shortIds: ['a1b2c3d4'],
+        },
+      },
     };
     const changed = replaceManagedClientInboundSni(original, 'new.example.com');
     expect(changed.streamSettings).toMatchObject({
-      realitySettings: { privateKey: 'PRIVATE', target: 'new.example.com:443', serverNames: ['new.example.com'], shortIds: ['a1b2c3d4'] }
+      realitySettings: {
+        privateKey: 'PRIVATE',
+        target: 'new.example.com:443',
+        serverNames: ['new.example.com'],
+        shortIds: ['a1b2c3d4'],
+      },
     });
-    expect((original.streamSettings as Record<string, any>).realitySettings.target).toBe('old.example.com:443');
+    expect((original.streamSettings as Record<string, any>).realitySettings.target).toBe(
+      'old.example.com:443',
+    );
   });
 });
 
 describe('VLESS share link builder', () => {
   it('encodes Reality parameters and remark', () => {
     const link = buildVlessShareLink({
-      uuid: '11111111-1111-4111-8111-111111111111', host: '203.0.113.10', port: 443,
-      publicKey: 'PUBLIC_KEY', shortId: 'a1b2c3d4', sni: 'www.microsoft.com', remark: 'Test node'
+      uuid: '11111111-1111-4111-8111-111111111111',
+      host: '203.0.113.10',
+      port: 443,
+      publicKey: 'PUBLIC_KEY',
+      shortId: 'a1b2c3d4',
+      sni: 'www.microsoft.com',
+      remark: 'Test node',
     });
     expect(link).toContain('vless://11111111-1111-4111-8111-111111111111@203.0.113.10:443?');
     expect(link).toContain('security=reality');
@@ -243,7 +395,9 @@ describe('Ubuntu hardening builders', () => {
     expect(script.indexOf('ufw allow "${SSH_PORT}/tcp"')).toBeLessThan(script.indexOf('ufw --force enable'));
     expect(script).toContain('ufw allow from "198.51.100.11" to any port "1443" proto tcp');
     expect(script).toContain('ufw status numbered | grep -E');
-    expect(script.indexOf('ufw --force enable')).toBeLessThan(script.indexOf('ufw status numbered | grep -E'));
+    expect(script.indexOf('ufw --force enable')).toBeLessThan(
+      script.indexOf('ufw status numbered | grep -E'),
+    );
     expect(script).toContain('ufw --force delete \"$rule_number\"');
     expect(script).toContain('PasswordAuthentication yes');
     expect(script).toContain('SSH_CONFIG_COMMITTED=1');
@@ -268,8 +422,6 @@ describe('Ubuntu hardening builders', () => {
   });
 });
 
-
-
 describe('AUX UFW verification builder', () => {
   it('parses the verbose UFW output, where ALLOW rules include the IN direction token', () => {
     const script = buildAuxFirewallVerificationScript('45.90.34.51', 443);
@@ -290,8 +442,8 @@ describe('AUX UFW verification builder', () => {
 describe('MAIN Stage 3 firewall and E2E builders', () => {
   it('opens only the TCP client port after confirming UFW defaults and an active listener', () => {
     const script = buildMainClientFirewallApplyScript(443);
-    expect(script).toContain("ufw status verbose");
-    expect(script).toContain("Default: deny \\(incoming\\)");
+    expect(script).toContain('ufw status verbose');
+    expect(script).toContain('Default: deny \\(incoming\\)');
     expect(script).toContain("ufw allow 443/tcp comment 'Cascade VPN Manager client inbound'");
     expect(script).toContain('ss -H -ltn "sport = :443"');
     expect(script).toContain('CASCADE_MAIN_CLIENT_FIREWALL_OK=1');
@@ -317,7 +469,7 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
       clientUuid: '11111111-1111-4111-8111-111111111111',
       clientPublicKey: 'abcdefghijklmnop1234567890abcd',
       clientShortId: 'a1b2c3d4',
-      clientSni: 'as-snab.ru'
+      clientSni: 'as-snab.ru',
     });
     expect(script).toContain('listen\": \"127.0.0.1\"');
     expect(script).toContain('\"network\": \"tcp\"');
@@ -329,13 +481,15 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
     expect(script).toContain('CASCADE_E2E_CLIENT_IP=');
     expect(script).toContain('trap cleanup EXIT');
     expect(script).toContain('rm -rf -- "$workdir"');
-    expect(() => buildMainCascadeE2eScript({
-      clientPort: 0,
-      clientUuid: '11111111-1111-4111-8111-111111111111',
-      clientPublicKey: 'abcdefghijklmnop1234567890abcd',
-      clientShortId: 'a1b2c3d4',
-      clientSni: 'as-snab.ru'
-    })).toThrow(/порт MAIN/);
+    expect(() =>
+      buildMainCascadeE2eScript({
+        clientPort: 0,
+        clientUuid: '11111111-1111-4111-8111-111111111111',
+        clientPublicKey: 'abcdefghijklmnop1234567890abcd',
+        clientShortId: 'a1b2c3d4',
+        clientSni: 'as-snab.ru',
+      }),
+    ).toThrow(/порт MAIN/);
   });
 
   it('expands only small IPv4 ranges for the local SNI scanner', () => {
@@ -347,35 +501,47 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
   });
 
   it('keeps timeweb.com and the client SNI in a custom cover-target pool', () => {
-    expect(resolveCoverTargetCandidates({
-      clientSni: 'vpn.example.com',
-      coverTargetCandidates: ['edge.example.com', 'backup.example.com']
-    })).toEqual(['vpn.example.com', 'timeweb.com', 'edge.example.com', 'backup.example.com']);
-    expect(resolveCoverTargetCandidates({ clientSni: 'vpn.example.com' })).toEqual(expect.arrayContaining(['timeweb.com', 'yandex.ru', 'wildberries.ru', '2gis.ru']));
+    expect(
+      resolveCoverTargetCandidates({
+        clientSni: 'vpn.example.com',
+        coverTargetCandidates: ['edge.example.com', 'backup.example.com'],
+      }),
+    ).toEqual(['vpn.example.com', 'timeweb.com', 'edge.example.com', 'backup.example.com']);
+    expect(resolveCoverTargetCandidates({ clientSni: 'vpn.example.com' })).toEqual(
+      expect.arrayContaining(['timeweb.com', 'yandex.ru', 'wildberries.ru', '2gis.ru']),
+    );
     expect(resolveCoverTargetCandidates({ clientSni: 'vpn.example.com' })).not.toContain('mail.ru');
   });
 
   it('builds AUX firewall steps for MAIN replacement without exposing extra sources', () => {
     const allow = buildAuxAllowNewMainScript('198.51.100.77', 443);
-    expect(allow).toContain('ufw allow from \'198.51.100.77\' to any port \'443\' proto tcp');
+    expect(allow).toContain("ufw allow from '198.51.100.77' to any port '443' proto tcp");
     expect(allow).toContain('AUX_FIREWALL_ALLOWED=1');
     const clean = buildAuxRemoveStaleMainScript('198.51.100.77', 443);
-    expect(clean).toContain('grep -vF \'198.51.100.77\'');
+    expect(clean).toContain("grep -vF '198.51.100.77'");
     expect(clean).toContain('AUX_FIREWALL_CLEANED=1');
     expect(() => buildAuxAllowNewMainScript('not-an-ip; rm -rf /', 443)).toThrow(/IP-адрес/);
   });
 
   it('builds a server-side cover-target agent with candidates and rollback', () => {
     const config = buildCoverAutoConfig({
-      panelPort: 22670, basePath: 'panelpath', username: 'admin', password: 'secret',
-      clientPort: 443, clientUuid: '11111111-1111-4111-8111-111111111111',
-      clientPublicKey: 'abcdefghijklmnop1234567890abcd', clientShortId: 'a1b2c3d4',
-      clientSni: 'timeweb.com', originalTarget: 'timeweb.com', currentTarget: 'www.microsoft.com',
+      panelPort: 22670,
+      basePath: 'panelpath',
+      username: 'admin',
+      password: 'secret',
+      clientPort: 443,
+      clientUuid: '11111111-1111-4111-8111-111111111111',
+      clientPublicKey: 'abcdefghijklmnop1234567890abcd',
+      clientShortId: 'a1b2c3d4',
+      clientSni: 'timeweb.com',
+      originalTarget: 'timeweb.com',
+      currentTarget: 'www.microsoft.com',
       auxHost: '138.249.0.38',
-      candidates: ['yandex.ru', 'www.microsoft.com', 'timeweb.com'], intervalSec: 60
+      candidates: ['yandex.ru', 'www.microsoft.com', 'timeweb.com'],
+      intervalSec: 60,
     });
     expect(JSON.parse(config).candidates).toContain('www.microsoft.com');
-    expect(JSON.parse(config).agentVersion).toBe(3);
+    expect(JSON.parse(config).agentVersion).toBe(6);
     const agent = buildCoverAutoAgentScript();
     expect(agent).toContain('Cascade cover-target watchdog');
     expect(agent).toContain('log_event("rollback"');
@@ -386,6 +552,13 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
     expect(agent).toContain('set_target(CFG, candidate)');
     expect(agent).toContain('int(time.time() * 1000)');
     expect(agent).toContain('set target failed');
+    expect(agent).toContain('record_vpn_state(healthy, state)');
+    expect(agent).toContain('log_event("vpn_down"');
+    expect(agent).toContain('recovered = status == "down"');
+    expect(agent).toContain('if recovered:');
+    expect(agent).toContain('def save_state(update):');
+    expect(agent).toContain('json.dump(current, fh, ensure_ascii=False)');
+    expect(agent).not.toContain('json.dump(state, fh, ensure_ascii=False)');
     expect(agent).toContain('for scheme in ("http", "https")');
     expect(agent).toContain('panel login failed');
     const pool = buildCoverPoolBody(['timeweb.com', 'yandex.ru']);
@@ -401,7 +574,12 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
     expect(install).toContain('systemctl restart cascade-cover-auto.service');
     expect(install).toContain('CASCADE_COVER_AUTO_INSTALLED=1');
     const eventScript = buildCoverAutoEventScript({
-      ts: 1, action: 'switch', from: 'timeweb.com', to: 'yandex.ru', ok: true, reason: "it's a manual test"
+      ts: 1,
+      action: 'switch',
+      from: 'timeweb.com',
+      to: 'yandex.ru',
+      ok: true,
+      reason: "it's a manual test",
     });
     expect(eventScript).toContain('events.jsonl');
     expect(eventScript).toContain('timeweb.com');
@@ -410,7 +588,13 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
 
   it('changes only the Reality cover target while keeping the client SNI and keys', () => {
     const uuid = '11111111-1111-4111-8111-111111111111';
-    const inbound = buildClientInbound({ port: 443, uuid, privateKey: 'private-key', shortId: 'a1b2c3d4', sni: 'timeweb.com' }) as Record<string, unknown>;
+    const inbound = buildClientInbound({
+      port: 443,
+      uuid,
+      privateKey: 'private-key',
+      shortId: 'a1b2c3d4',
+      sni: 'timeweb.com',
+    }) as Record<string, unknown>;
     const updated = replaceManagedClientInboundTarget(inbound, 'www.microsoft.com');
     const updatedStream = updated.streamSettings as { realitySettings: Record<string, unknown> };
     const originalStream = inbound.streamSettings as { realitySettings: Record<string, unknown> };
@@ -418,17 +602,45 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
     expect(updatedStream.realitySettings.serverNames).toEqual(['timeweb.com']);
     expect(updatedStream.realitySettings.privateKey).toBe('private-key');
     expect(originalStream.realitySettings.target).toBe('timeweb.com:443');
-    expect(() => assertManagedInboundCompatible(updated, {
-      port: 443, uuid, privateKey: 'private-key', shortId: 'a1b2c3d4', sni: 'timeweb.com', targetHost: 'www.microsoft.com'
-    })).not.toThrow();
-    expect(() => assertManagedInboundCompatible(updated, {
-      port: 443, uuid, privateKey: 'private-key', shortId: 'a1b2c3d4', sni: 'timeweb.com'
-    })).toThrow();
-    const built = buildClientInbound({ port: 443, uuid, privateKey: 'private-key', publicKey: 'public-key', shortId: 'a1b2c3d4', sni: 'timeweb.com', targetHost: 'www.microsoft.com', publicHost: 'vpn.example.com' }) as { streamSettings: { realitySettings: Record<string, unknown> }; shareAddrStrategy: string; shareAddr: string };
+    expect(() =>
+      assertManagedInboundCompatible(updated, {
+        port: 443,
+        uuid,
+        privateKey: 'private-key',
+        shortId: 'a1b2c3d4',
+        sni: 'timeweb.com',
+        targetHost: 'www.microsoft.com',
+      }),
+    ).not.toThrow();
+    expect(() =>
+      assertManagedInboundCompatible(updated, {
+        port: 443,
+        uuid,
+        privateKey: 'private-key',
+        shortId: 'a1b2c3d4',
+        sni: 'timeweb.com',
+      }),
+    ).toThrow();
+    const built = buildClientInbound({
+      port: 443,
+      uuid,
+      privateKey: 'private-key',
+      publicKey: 'public-key',
+      shortId: 'a1b2c3d4',
+      sni: 'timeweb.com',
+      targetHost: 'www.microsoft.com',
+      publicHost: 'vpn.example.com',
+    }) as {
+      streamSettings: { realitySettings: Record<string, unknown> };
+      shareAddrStrategy: string;
+      shareAddr: string;
+    };
     expect(built.streamSettings.realitySettings.target).toBe('www.microsoft.com:443');
     expect(built.streamSettings.realitySettings.serverNames).toEqual(['timeweb.com']);
     expect(built.streamSettings.realitySettings.settings).toMatchObject({
-      publicKey: 'public-key', fingerprint: 'firefox', spiderX: '/'
+      publicKey: 'public-key',
+      fingerprint: 'firefox',
+      spiderX: '/',
     });
     expect(built.shareAddrStrategy).toBe('custom');
     expect(built.shareAddr).toBe('vpn.example.com');
@@ -440,7 +652,7 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
       clientUuid: '11111111-1111-4111-8111-111111111111',
       clientPublicKey: 'abcdefghijklmnop1234567890abcd',
       clientShortId: 'a1b2c3d4',
-      clientSni: 'as-snab.ru'
+      clientSni: 'as-snab.ru',
     };
     const withFlow = buildMainCascadeE2eScript(base);
     const withoutFlow = buildMainCascadeE2eScript({ ...base, flow: '' });
@@ -451,11 +663,29 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
 
   it('refuses to reuse a user outbound tag when its protocol is unsafe for the selected route', () => {
     const aux = {
-      tag: 'aux', protocol: 'vless', settings: { address: '138.249.0.38', port: 443, id: 'aux-uuid' },
-      streamSettings: { network: 'raw', security: 'reality', realitySettings: { serverName: 'timeweb.cloud', password: 'aux-public', shortId: '11223344' } }
+      tag: 'aux',
+      protocol: 'vless',
+      settings: { address: '138.249.0.38', port: 443, id: 'aux-uuid' },
+      streamSettings: {
+        network: 'raw',
+        security: 'reality',
+        realitySettings: { serverName: 'timeweb.cloud', password: 'aux-public', shortId: '11223344' },
+      },
     };
-    expect(() => mergeMainTemplate({ outbounds: [{ tag: 'direct', protocol: 'blackhole' }] }, aux, DEFAULT_CASCADE_SETTINGS)).toThrow(/DIRECT outbound/);
-    expect(() => mergeMainTemplate({ outbounds: [{ tag: 'blocked', protocol: 'freedom' }] }, aux, DEFAULT_CASCADE_SETTINGS)).toThrow(/blackhole outbound/);
+    expect(() =>
+      mergeMainTemplate(
+        { outbounds: [{ tag: 'direct', protocol: 'blackhole' }] },
+        aux,
+        DEFAULT_CASCADE_SETTINGS,
+      ),
+    ).toThrow(/DIRECT outbound/);
+    expect(() =>
+      mergeMainTemplate(
+        { outbounds: [{ tag: 'blocked', protocol: 'freedom' }] },
+        aux,
+        DEFAULT_CASCADE_SETTINGS,
+      ),
+    ).toThrow(/blackhole outbound/);
   });
 
   it('merges fail-closed routing and DNS while preserving unrelated template data', () => {
@@ -463,10 +693,10 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
       log: { loglevel: 'warning' },
       outbounds: [
         { tag: 'direct', protocol: 'freedom' },
-        { tag: 'blocked', protocol: 'blackhole' }
+        { tag: 'blocked', protocol: 'blackhole' },
       ],
       routing: { rules: [{ type: 'field', inboundTag: ['api'], outboundTag: 'api' }] },
-      dns: { servers: ['9.9.9.9'] }
+      dns: { servers: ['9.9.9.9'] },
     };
     const settings = {
       ...DEFAULT_CASCADE_SETTINGS,
@@ -474,15 +704,33 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
       useGeoTags: true,
       blockBittorrent: true,
       forceAuxDomains: ['special.ru'],
-      forceDirectDomains: ['vk.com']
+      forceDirectDomains: ['vk.com'],
     };
-    const merged = mergeMainTemplate(current, {
-      tag: 'aux', protocol: 'vless', settings: { address: '138.249.0.38', port: 443, id: 'aux-uuid', encryption: 'none', flow: 'xtls-rprx-vision' },
-      streamSettings: { network: 'raw', security: 'reality', realitySettings: { serverName: 'timeweb.cloud', password: 'aux-public', shortId: '11223344' }, sockopt: { domainStrategy: 'UseIPv4' } }
-    }, settings);
+    const merged = mergeMainTemplate(
+      current,
+      {
+        tag: 'aux',
+        protocol: 'vless',
+        settings: {
+          address: '138.249.0.38',
+          port: 443,
+          id: 'aux-uuid',
+          encryption: 'none',
+          flow: 'xtls-rprx-vision',
+        },
+        streamSettings: {
+          network: 'raw',
+          security: 'reality',
+          realitySettings: { serverName: 'timeweb.cloud', password: 'aux-public', shortId: '11223344' },
+          sockopt: { domainStrategy: 'UseIPv4' },
+        },
+      },
+      settings,
+    );
     const rules = (merged.routing as Record<string, any>).rules as Array<Record<string, any>>;
-    expect(rules.findIndex((r) => r.outboundTag === 'aux' && r.domain?.includes('domain:special.ru')))
-      .toBeLessThan(rules.findIndex((r) => r.domain?.includes('domain:ru')));
+    expect(
+      rules.findIndex((r) => r.outboundTag === 'aux' && r.domain?.includes('domain:special.ru')),
+    ).toBeLessThan(rules.findIndex((r) => r.domain?.includes('domain:ru')));
     expect(rules.at(-1)).toMatchObject({ network: 'tcp,udp', outboundTag: 'aux' });
     expect(merged.dns).toMatchObject({ queryStrategy: 'UseIPv4' });
     expect((merged.dns as Record<string, any>).servers).toContain('1.1.1.1');
@@ -494,147 +742,352 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
 
 describe('VPS resource assessment', () => {
   it('accepts 961 MiB visible RAM as a nominal 1-GiB VPS and checks the raw disk size', () => {
-    const result = assessVpsResources({ cpuCount: 1, memoryMiB: 961, diskDeviceGb: 10, rootFilesystemGiB: 8.6 });
-    expect(result).toEqual({ ok: true, warning: false, memoryOk: true, diskOk: true, lowMemoryAuxAccepted: false });
+    const result = assessVpsResources({
+      cpuCount: 1,
+      memoryMiB: 961,
+      diskDeviceGb: 10,
+      rootFilesystemGiB: 8.6,
+    });
+    expect(result).toEqual({
+      ok: true,
+      warning: false,
+      memoryOk: true,
+      diskOk: true,
+      lowMemoryAuxAccepted: false,
+    });
   });
 
   it('uses root filesystem as a warning-level proxy when the hypervisor hides the disk device', () => {
-    const result = assessVpsResources({ cpuCount: 1, memoryMiB: 961, diskDeviceGb: 0, rootFilesystemGiB: 8.6 });
-    expect(result).toEqual({ ok: true, warning: true, memoryOk: true, diskOk: true, lowMemoryAuxAccepted: false });
+    const result = assessVpsResources({
+      cpuCount: 1,
+      memoryMiB: 961,
+      diskDeviceGb: 0,
+      rootFilesystemGiB: 8.6,
+    });
+    expect(result).toEqual({
+      ok: true,
+      warning: true,
+      memoryOk: true,
+      diskOk: true,
+      lowMemoryAuxAccepted: false,
+    });
   });
 
   it('does not let SWAP replace a physical RAM or disk requirement', () => {
-    const lowRam = assessVpsResources({ cpuCount: 1, memoryMiB: 850, diskDeviceGb: 10, rootFilesystemGiB: 8.6 });
-    const smallDisk = assessVpsResources({ cpuCount: 1, memoryMiB: 961, diskDeviceGb: 8, rootFilesystemGiB: 7.5 });
+    const lowRam = assessVpsResources({
+      cpuCount: 1,
+      memoryMiB: 850,
+      diskDeviceGb: 10,
+      rootFilesystemGiB: 8.6,
+    });
+    const smallDisk = assessVpsResources({
+      cpuCount: 1,
+      memoryMiB: 961,
+      diskDeviceGb: 8,
+      rootFilesystemGiB: 7.5,
+    });
     expect(lowRam.ok).toBe(false);
     expect(smallDisk.ok).toBe(false);
   });
 });
 
-
 describe('assembled MAIN config (current Xray users schema)', () => {
   it('accepts a runtime config that exposes VLESS clients as users', () => {
     const config = {
-      inbounds: [{
-        port: 443, protocol: 'vless',
-        settings: { users: [{ id: 'client-uuid', flow: 'xtls-rprx-vision' }], decryption: 'none' },
-        streamSettings: { network: 'tcp', security: 'reality', realitySettings: { privateKey: 'client-private', target: 'www.microsoft.com:443', serverNames: ['www.microsoft.com'], shortIds: ['a1b2c3d4'] } },
-        sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'] }
-      }],
+      inbounds: [
+        {
+          port: 443,
+          protocol: 'vless',
+          settings: { users: [{ id: 'client-uuid', flow: 'xtls-rprx-vision' }], decryption: 'none' },
+          streamSettings: {
+            network: 'tcp',
+            security: 'reality',
+            realitySettings: {
+              privateKey: 'client-private',
+              target: 'www.microsoft.com:443',
+              serverNames: ['www.microsoft.com'],
+              shortIds: ['a1b2c3d4'],
+            },
+          },
+          sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'] },
+        },
+      ],
       outbounds: [
         { tag: 'direct', protocol: 'freedom' },
         { tag: 'blocked', protocol: 'blackhole' },
         {
-        tag: 'aux', protocol: 'vless',
-        settings: { address: '203.0.113.20', port: 443, id: 'aux-uuid', flow: 'xtls-rprx-vision', encryption: 'none' },
-        streamSettings: { network: 'raw', security: 'reality', realitySettings: { serverName: 'www.microsoft.com', password: 'aux-public', shortId: '11223344' } }
-      }],
-      routing: { domainStrategy: 'IPIfNonMatch', rules: [
-        { ip: ['geoip:private'], outboundTag: 'blocked' },
-        { domain: ['domain:ru', 'domain:su', 'domain:xn--p1ai'], outboundTag: 'direct' },
-        { network: 'tcp,udp', outboundTag: 'aux' }
-      ] },
-      dns: { queryStrategy: 'UseIPv4', servers: [
-        { address: '77.88.8.8', domains: ['domain:ru', 'domain:su', 'domain:xn--p1ai'] }, '1.1.1.1', '8.8.8.8'
-      ] }
+          tag: 'aux',
+          protocol: 'vless',
+          settings: {
+            address: '203.0.113.20',
+            port: 443,
+            id: 'aux-uuid',
+            flow: 'xtls-rprx-vision',
+            encryption: 'none',
+          },
+          streamSettings: {
+            network: 'raw',
+            security: 'reality',
+            realitySettings: { serverName: 'www.microsoft.com', password: 'aux-public', shortId: '11223344' },
+          },
+        },
+      ],
+      routing: {
+        domainStrategy: 'IPIfNonMatch',
+        rules: [
+          { ip: ['geoip:private'], outboundTag: 'blocked' },
+          { domain: ['domain:ru', 'domain:su', 'domain:xn--p1ai'], outboundTag: 'direct' },
+          { network: 'tcp,udp', outboundTag: 'aux' },
+        ],
+      },
+      dns: {
+        queryStrategy: 'UseIPv4',
+        servers: [
+          { address: '77.88.8.8', domains: ['domain:ru', 'domain:su', 'domain:xn--p1ai'] },
+          '1.1.1.1',
+          '8.8.8.8',
+        ],
+      },
     };
-    expect(() => verifyAssembledMainConfig(config, {
-      clientPort: 443, clientUuid: 'client-uuid', clientShortId: 'a1b2c3d4', clientSni: 'www.microsoft.com',
-      auxHost: '203.0.113.20', auxPort: 443, auxUuid: 'aux-uuid', auxPublicKey: 'aux-public', auxShortId: '11223344', auxSni: 'www.microsoft.com',
-      dnsRouting: true, settings: { blockBittorrent: false, useGeoTags: false, forceDirectDomains: [], forceAuxDomains: [] }
-    })).not.toThrow();
+    expect(() =>
+      verifyAssembledMainConfig(config, {
+        clientPort: 443,
+        clientUuid: 'client-uuid',
+        clientShortId: 'a1b2c3d4',
+        clientSni: 'www.microsoft.com',
+        auxHost: '203.0.113.20',
+        auxPort: 443,
+        auxUuid: 'aux-uuid',
+        auxPublicKey: 'aux-public',
+        auxShortId: '11223344',
+        auxSni: 'www.microsoft.com',
+        dnsRouting: true,
+        settings: { blockBittorrent: false, useGeoTags: false, forceDirectDomains: [], forceAuxDomains: [] },
+      }),
+    ).not.toThrow();
   });
 });
 
 describe('assembled MAIN VLESS schema compatibility', () => {
   it('accepts Xray clients array and the inbound-level default flow', () => {
     const config = {
-      inbounds: [{
-        port: 443, protocol: 'vless',
-        settings: {
-          users: [],
-          clients: [{ id: 'client-uuid' }],
-          flow: 'xtls-rprx-vision',
-          decryption: 'none'
+      inbounds: [
+        {
+          port: 443,
+          protocol: 'vless',
+          settings: {
+            users: [],
+            clients: [{ id: 'client-uuid' }],
+            flow: 'xtls-rprx-vision',
+            decryption: 'none',
+          },
+          streamSettings: {
+            network: 'tcp',
+            security: 'reality',
+            realitySettings: {
+              privateKey: 'client-private',
+              target: 'www.microsoft.com:443',
+              serverNames: ['www.microsoft.com'],
+              shortIds: ['a1b2c3d4'],
+            },
+          },
+          sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'] },
         },
-        streamSettings: { network: 'tcp', security: 'reality', realitySettings: { privateKey: 'client-private', target: 'www.microsoft.com:443', serverNames: ['www.microsoft.com'], shortIds: ['a1b2c3d4'] } },
-        sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'] }
-      }],
+      ],
       outbounds: [
         { tag: 'direct', protocol: 'freedom' },
         { tag: 'blocked', protocol: 'blackhole' },
-        { tag: 'aux', protocol: 'vless', settings: { address: '203.0.113.20', port: 443, id: 'aux-uuid', flow: 'xtls-rprx-vision', encryption: 'none' }, streamSettings: { network: 'raw', security: 'reality', realitySettings: { serverName: 'www.microsoft.com', password: 'aux-public', shortId: '11223344' } } }
+        {
+          tag: 'aux',
+          protocol: 'vless',
+          settings: {
+            address: '203.0.113.20',
+            port: 443,
+            id: 'aux-uuid',
+            flow: 'xtls-rprx-vision',
+            encryption: 'none',
+          },
+          streamSettings: {
+            network: 'raw',
+            security: 'reality',
+            realitySettings: { serverName: 'www.microsoft.com', password: 'aux-public', shortId: '11223344' },
+          },
+        },
       ],
-      routing: { domainStrategy: 'IPIfNonMatch', rules: [
-        { ip: ['geoip:private'], outboundTag: 'blocked' },
-        { domain: ['domain:ru', 'domain:su', 'domain:xn--p1ai'], outboundTag: 'direct' },
-        { network: 'tcp,udp', outboundTag: 'aux' }
-      ] },
-      dns: { queryStrategy: 'UseIPv4', servers: [
-        { address: '77.88.8.8', domains: ['domain:ru', 'domain:su', 'domain:xn--p1ai'] }, '1.1.1.1', '8.8.8.8'
-      ] }
+      routing: {
+        domainStrategy: 'IPIfNonMatch',
+        rules: [
+          { ip: ['geoip:private'], outboundTag: 'blocked' },
+          { domain: ['domain:ru', 'domain:su', 'domain:xn--p1ai'], outboundTag: 'direct' },
+          { network: 'tcp,udp', outboundTag: 'aux' },
+        ],
+      },
+      dns: {
+        queryStrategy: 'UseIPv4',
+        servers: [
+          { address: '77.88.8.8', domains: ['domain:ru', 'domain:su', 'domain:xn--p1ai'] },
+          '1.1.1.1',
+          '8.8.8.8',
+        ],
+      },
     };
-    expect(() => verifyAssembledMainConfig(config, {
-      clientPort: 443, clientUuid: 'client-uuid', clientShortId: 'a1b2c3d4', clientSni: 'www.microsoft.com',
-      auxHost: '203.0.113.20', auxPort: 443, auxUuid: 'aux-uuid', auxPublicKey: 'aux-public', auxShortId: '11223344', auxSni: 'www.microsoft.com',
-      dnsRouting: true, settings: { blockBittorrent: false, useGeoTags: false, forceDirectDomains: [], forceAuxDomains: [] }
-    })).not.toThrow();
+    expect(() =>
+      verifyAssembledMainConfig(config, {
+        clientPort: 443,
+        clientUuid: 'client-uuid',
+        clientShortId: 'a1b2c3d4',
+        clientSni: 'www.microsoft.com',
+        auxHost: '203.0.113.20',
+        auxPort: 443,
+        auxUuid: 'aux-uuid',
+        auxPublicKey: 'aux-public',
+        auxShortId: '11223344',
+        auxSni: 'www.microsoft.com',
+        dnsRouting: true,
+        settings: { blockBittorrent: false, useGeoTags: false, forceDirectDomains: [], forceAuxDomains: [] },
+      }),
+    ).not.toThrow();
   });
 
   it('does not fall back to users when an explicit empty clients array takes precedence', () => {
     const config = {
-      inbounds: [{
-        port: 443, protocol: 'vless',
-        settings: {
-          users: [{ id: 'client-uuid', flow: 'xtls-rprx-vision' }],
-          clients: [],
-          decryption: 'none'
+      inbounds: [
+        {
+          port: 443,
+          protocol: 'vless',
+          settings: {
+            users: [{ id: 'client-uuid', flow: 'xtls-rprx-vision' }],
+            clients: [],
+            decryption: 'none',
+          },
+          streamSettings: {
+            network: 'tcp',
+            security: 'reality',
+            realitySettings: {
+              privateKey: 'client-private',
+              target: 'www.microsoft.com:443',
+              serverNames: ['www.microsoft.com'],
+              shortIds: ['a1b2c3d4'],
+            },
+          },
+          sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'] },
         },
-        streamSettings: { network: 'tcp', security: 'reality', realitySettings: { privateKey: 'client-private', target: 'www.microsoft.com:443', serverNames: ['www.microsoft.com'], shortIds: ['a1b2c3d4'] } },
-        sniffing: { enabled: true, destOverride: ['http', 'tls', 'quic'] }
-      }],
+      ],
       outbounds: [
         { tag: 'direct', protocol: 'freedom' },
         { tag: 'blocked', protocol: 'blackhole' },
-        { tag: 'aux', protocol: 'vless', settings: { address: '203.0.113.20', port: 443, id: 'aux-uuid', flow: 'xtls-rprx-vision', encryption: 'none' }, streamSettings: { network: 'raw', security: 'reality', realitySettings: { serverName: 'www.microsoft.com', password: 'aux-public', shortId: '11223344' } } }
+        {
+          tag: 'aux',
+          protocol: 'vless',
+          settings: {
+            address: '203.0.113.20',
+            port: 443,
+            id: 'aux-uuid',
+            flow: 'xtls-rprx-vision',
+            encryption: 'none',
+          },
+          streamSettings: {
+            network: 'raw',
+            security: 'reality',
+            realitySettings: { serverName: 'www.microsoft.com', password: 'aux-public', shortId: '11223344' },
+          },
+        },
       ],
-      routing: { domainStrategy: 'IPIfNonMatch', rules: [
-        { ip: ['geoip:private'], outboundTag: 'blocked' },
-        { domain: ['domain:ru', 'domain:su', 'domain:xn--p1ai'], outboundTag: 'direct' },
-        { network: 'tcp,udp', outboundTag: 'aux' }
-      ] },
-      dns: { queryStrategy: 'UseIPv4', servers: [
-        { address: '77.88.8.8', domains: ['domain:ru', 'domain:su', 'domain:xn--p1ai'] }, '1.1.1.1', '8.8.8.8'
-      ] }
+      routing: {
+        domainStrategy: 'IPIfNonMatch',
+        rules: [
+          { ip: ['geoip:private'], outboundTag: 'blocked' },
+          { domain: ['domain:ru', 'domain:su', 'domain:xn--p1ai'], outboundTag: 'direct' },
+          { network: 'tcp,udp', outboundTag: 'aux' },
+        ],
+      },
+      dns: {
+        queryStrategy: 'UseIPv4',
+        servers: [
+          { address: '77.88.8.8', domains: ['domain:ru', 'domain:su', 'domain:xn--p1ai'] },
+          '1.1.1.1',
+          '8.8.8.8',
+        ],
+      },
     };
-    expect(() => verifyAssembledMainConfig(config, {
-      clientPort: 443, clientUuid: 'client-uuid', clientShortId: 'a1b2c3d4', clientSni: 'www.microsoft.com',
-      auxHost: '203.0.113.20', auxPort: 443, auxUuid: 'aux-uuid', auxPublicKey: 'aux-public', auxShortId: '11223344', auxSni: 'www.microsoft.com',
-      dnsRouting: true, settings: { blockBittorrent: false, useGeoTags: false, forceDirectDomains: [], forceAuxDomains: [] }
-    })).toThrow(/не содержит сохранённый UUID\/flow/);
+    expect(() =>
+      verifyAssembledMainConfig(config, {
+        clientPort: 443,
+        clientUuid: 'client-uuid',
+        clientShortId: 'a1b2c3d4',
+        clientSni: 'www.microsoft.com',
+        auxHost: '203.0.113.20',
+        auxPort: 443,
+        auxUuid: 'aux-uuid',
+        auxPublicKey: 'aux-public',
+        auxShortId: '11223344',
+        auxSni: 'www.microsoft.com',
+        dnsRouting: true,
+        settings: { blockBittorrent: false, useGeoTags: false, forceDirectDomains: [], forceAuxDomains: [] },
+      }),
+    ).toThrow(/не содержит сохранённый UUID\/flow/);
   });
 });
 
 describe('managed MAIN inbound verification', () => {
   const inbound = {
-    remark: 'Cascade VPN Manager', port: 443, protocol: 'vless',
-    settings: JSON.stringify({ decryption: 'none', clients: [{ id: 'client-uuid', flow: 'xtls-rprx-vision' }] }),
-    streamSettings: JSON.stringify({ network: 'raw', security: 'reality', realitySettings: { privateKey: 'client-private', target: 'www.microsoft.com:443', serverNames: ['www.microsoft.com'], shortIds: ['a1b2c3d4'] } }),
-    sniffing: JSON.stringify({ enabled: true, destOverride: ['http', 'tls', 'quic'] })
+    remark: 'Cascade VPN Manager',
+    port: 443,
+    protocol: 'vless',
+    settings: JSON.stringify({
+      decryption: 'none',
+      clients: [{ id: 'client-uuid', flow: 'xtls-rprx-vision' }],
+    }),
+    streamSettings: JSON.stringify({
+      network: 'raw',
+      security: 'reality',
+      realitySettings: {
+        privateKey: 'client-private',
+        target: 'www.microsoft.com:443',
+        serverNames: ['www.microsoft.com'],
+        shortIds: ['a1b2c3d4'],
+      },
+    }),
+    sniffing: JSON.stringify({ enabled: true, destOverride: ['http', 'tls', 'quic'] }),
   };
   it('accepts the same managed inbound when resumed after a partial deployment', () => {
-    expect(() => assertManagedInboundCompatible(inbound, { port: 443, uuid: 'client-uuid', privateKey: 'client-private', shortId: 'a1b2c3d4', sni: 'www.microsoft.com' })).not.toThrow();
+    expect(() =>
+      assertManagedInboundCompatible(inbound, {
+        port: 443,
+        uuid: 'client-uuid',
+        privateKey: 'client-private',
+        shortId: 'a1b2c3d4',
+        sni: 'www.microsoft.com',
+      }),
+    ).not.toThrow();
   });
   it('refuses to overwrite a managed-remark inbound with another UUID', () => {
-    const changed = { ...inbound, settings: JSON.stringify({ decryption: 'none', clients: [{ id: 'other-uuid', flow: 'xtls-rprx-vision' }] }) };
-    expect(() => assertManagedInboundCompatible(changed, { port: 443, uuid: 'client-uuid', privateKey: 'client-private', shortId: 'a1b2c3d4', sni: 'www.microsoft.com' })).toThrow(/другой UUID клиента/);
+    const changed = {
+      ...inbound,
+      settings: JSON.stringify({
+        decryption: 'none',
+        clients: [{ id: 'other-uuid', flow: 'xtls-rprx-vision' }],
+      }),
+    };
+    expect(() =>
+      assertManagedInboundCompatible(changed, {
+        port: 443,
+        uuid: 'client-uuid',
+        privateKey: 'client-private',
+        shortId: 'a1b2c3d4',
+        sni: 'www.microsoft.com',
+      }),
+    ).toThrow(/другой UUID клиента/);
   });
 });
 
-
 describe('Stage 3 DNS baseline', () => {
   it('restores the original DNS object when DNS routing is disabled after a previous activation', () => {
-    const current = { dns: { servers: ['77.88.8.8', '1.1.1.1'], queryStrategy: 'UseIPv4' }, routing: { rules: [] }, log: { loglevel: 'warning' } };
+    const current = {
+      dns: { servers: ['77.88.8.8', '1.1.1.1'], queryStrategy: 'UseIPv4' },
+      routing: { rules: [] },
+      log: { loglevel: 'warning' },
+    };
     const originalDns = { servers: ['9.9.9.9'], queryStrategy: 'UseIP' };
     const restored = restoreStage3DnsBaseline(current, true, originalDns);
     expect(restored.dns).toEqual(originalDns);
@@ -643,7 +1096,11 @@ describe('Stage 3 DNS baseline', () => {
   });
 
   it('removes the app-added DNS block when the original template did not have one', () => {
-    const restored = restoreStage3DnsBaseline({ dns: { servers: ['77.88.8.8'] }, routing: {} }, false, undefined);
+    const restored = restoreStage3DnsBaseline(
+      { dns: { servers: ['77.88.8.8'] }, routing: {} },
+      false,
+      undefined,
+    );
     expect(restored).not.toHaveProperty('dns');
     expect(restored.routing).toEqual({});
   });
@@ -651,29 +1108,31 @@ describe('Stage 3 DNS baseline', () => {
 
 describe('Stage 3 managed client flow baseline', () => {
   it('keeps Vision flow only when the backed-up inbound can hold it', () => {
-    expect(resolveManagedClientBaselineFlow(
-      { streamSettings: { network: 'tcp', security: 'reality' } },
-      'xtls-rprx-vision'
-    )).toBe('xtls-rprx-vision');
+    expect(
+      resolveManagedClientBaselineFlow(
+        { streamSettings: { network: 'tcp', security: 'reality' } },
+        'xtls-rprx-vision',
+      ),
+    ).toBe('xtls-rprx-vision');
   });
 
   it('drops a reported Vision flow for a legacy RAW inbound', () => {
     // 3x-ui strips flow on RAW inbounds, so a client API report cannot be
     // restored there; using it as the rollback target makes rollback fail.
-    expect(resolveManagedClientBaselineFlow(
-      { streamSettings: { network: 'raw', security: 'reality' } },
-      'xtls-rprx-vision'
-    )).toBe('');
+    expect(
+      resolveManagedClientBaselineFlow(
+        { streamSettings: { network: 'raw', security: 'reality' } },
+        'xtls-rprx-vision',
+      ),
+    ).toBe('');
   });
 
   it('normalizes an unset or unknown flow to empty', () => {
-    expect(resolveManagedClientBaselineFlow(
-      { streamSettings: { network: 'tcp', security: 'reality' } },
-      ''
-    )).toBe('');
-    expect(resolveManagedClientBaselineFlow(
-      { streamSettings: { network: 'tcp', security: 'reality' } },
-      'none'
-    )).toBe('');
+    expect(
+      resolveManagedClientBaselineFlow({ streamSettings: { network: 'tcp', security: 'reality' } }, ''),
+    ).toBe('');
+    expect(
+      resolveManagedClientBaselineFlow({ streamSettings: { network: 'tcp', security: 'reality' } }, 'none'),
+    ).toBe('');
   });
 });

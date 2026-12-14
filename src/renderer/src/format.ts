@@ -8,6 +8,18 @@ export function fmtDate(value?: number) {
   return value ? new Date(value).toLocaleString('ru-RU', { dateStyle: 'short', timeStyle: 'short' }) : '—';
 }
 
+/** Bytes per second → human-readable bit rate (network speeds are shown in bits). */
+export function fmtBitrate(bytesPerSecond?: number): string {
+  const units = ['бит/с', 'Кбит/с', 'Мбит/с', 'Гбит/с'];
+  let value = Math.max(0, bytesPerSecond ?? 0) * 8;
+  let index = 0;
+  while (value >= 1000 && index < units.length - 1) {
+    value /= 1000;
+    index += 1;
+  }
+  return `${value.toLocaleString('ru-RU', { maximumFractionDigits: index === 0 ? 0 : 1 })} ${units[index]}`;
+}
+
 export function fmtLogTime(value?: string): string {
   if (!value) return '—';
   const numeric = Number(value);
@@ -28,11 +40,23 @@ export function fmtBytes(value?: number) {
 }
 
 export function statusLabel(status: ServerRecord['status']) {
-  return ({ new: 'Не проверен', provisioning: 'Настройка', ready: 'SSH доступен', degraded: 'Есть проблемы', down: 'Недоступен', retired: 'Выведен' })[status];
+  return {
+    new: 'Не проверен',
+    provisioning: 'Настройка',
+    ready: 'SSH доступен',
+    degraded: 'Есть проблемы',
+    down: 'Недоступен',
+    retired: 'Выведен',
+  }[status];
 }
 
 export function roleLabel(role: ServerRecord['role']) {
-  return ({ main: 'MAIN · Главный', aux: 'AUX · Выходной', 'aux-standby': 'Резервный AUX', retired: 'Выведен' })[role];
+  return {
+    main: 'MAIN · Главный',
+    aux: 'AUX · Выходной',
+    'aux-standby': 'Резервный AUX',
+    retired: 'Выведен',
+  }[role];
 }
 
 export function errorText(error: unknown) {

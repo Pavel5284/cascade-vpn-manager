@@ -21,7 +21,7 @@ export interface CoverAutoConfigInput {
 export const COVER_AUTO_DIR = '/root/.cascade-manager/cover-auto';
 export const COVER_AUTO_SERVICE = 'cascade-cover-auto.service';
 /** Bump when agent.py/probe.sh/config contract changes; the app auto-updates installed agents. */
-export const COVER_AUTO_AGENT_VERSION = 3;
+export const COVER_AUTO_AGENT_VERSION = 6;
 
 /** Server-side copy of the operator's SNI pool. The agent re-reads it every cycle. */
 export function buildCoverPoolBody(candidates: string[]): string {
@@ -41,23 +41,27 @@ echo CASCADE_COVER_POOL_SAVED=1
 }
 
 export function buildCoverAutoConfig(input: CoverAutoConfigInput): string {
-  return JSON.stringify({
-    agentVersion: COVER_AUTO_AGENT_VERSION,
-    panelPort: input.panelPort,
-    basePath: input.basePath,
-    username: input.username,
-    password: input.password,
-    clientPort: input.clientPort,
-    clientUuid: input.clientUuid,
-    clientPublicKey: input.clientPublicKey,
-    clientShortId: input.clientShortId,
-    clientSni: input.clientSni,
-    originalTarget: input.originalTarget,
-    currentTarget: input.currentTarget,
-    auxHost: input.auxHost,
-    candidates: input.candidates,
-    intervalSec: Math.max(15, input.intervalSec)
-  }, null, 2);
+  return JSON.stringify(
+    {
+      agentVersion: COVER_AUTO_AGENT_VERSION,
+      panelPort: input.panelPort,
+      basePath: input.basePath,
+      username: input.username,
+      password: input.password,
+      clientPort: input.clientPort,
+      clientUuid: input.clientUuid,
+      clientPublicKey: input.clientPublicKey,
+      clientShortId: input.clientShortId,
+      clientSni: input.clientSni,
+      originalTarget: input.originalTarget,
+      currentTarget: input.currentTarget,
+      auxHost: input.auxHost,
+      candidates: input.candidates,
+      intervalSec: Math.max(15, input.intervalSec),
+    },
+    null,
+    2,
+  );
 }
 
 export function buildCoverAutoE2eScript(cfg: CoverAutoConfigInput): string {
@@ -66,13 +70,15 @@ export function buildCoverAutoE2eScript(cfg: CoverAutoConfigInput): string {
     clientUuid: cfg.clientUuid,
     clientPublicKey: cfg.clientPublicKey,
     clientShortId: cfg.clientShortId,
-    clientSni: cfg.clientSni
+    clientSni: cfg.clientSni,
   });
 }
 
 export function buildCoverAutoProbeScripts(candidates: string[]): Record<string, string> {
   const out: Record<string, string> = {};
-  candidates.forEach((candidate, index) => { out[`probe_${index}.sh`] = buildSniProbeScript(candidate); });
+  candidates.forEach((candidate, index) => {
+    out[`probe_${index}.sh`] = buildSniProbeScript(candidate);
+  });
   return out;
 }
 
@@ -170,10 +176,13 @@ def load_state():
         return {}
 
 
-def save_state(state):
+def save_state(update):
+    """Merge updates so availability flags survive target changes."""
+    current = load_state()
+    current.update(update)
     tmp = STATE_PATH.with_suffix(".tmp")
     with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(state, fh, ensure_ascii=False)
+        json.dump(current, fh, ensure_ascii=False)
     tmp.replace(STATE_PATH)
 
 
@@ -368,6 +377,46 @@ def current_target_from_disk():
     return ""
 
 
+def format_duration(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "%d с" % seconds
+    minutes = seconds // 60
+    if minutes < 60:
+        return "%d мин" % minutes
+    hours = minutes // 60
+    if hours < 24:
+        return "%d ч %d мин" % (hours, minutes % 60)
+    return "%d д %d ч" % (hours // 24, hours % 24)
+
+
+def record_vpn_state(healthy, state):
+    """Journal VPN up/down transitions. Outages need 3 minutes of failures."""
+    now = int(time.time())
+    status = str(state.get("vpnStatus") or "unknown")
+    since = int(state.get("vpnSince") or now)
+    if healthy:
+        recovered = status == "down"
+        if recovered:
+            detail = "E2E прошёл, VPN снова доступен; простой %s" % format_duration(now - since)
+            log_event("vpn_up", "", "", True, detail)
+        save_state({"vpnStatus": "up", "vpnSince": since if status == "up" else now,
+                    "vpnDownSince": None, "vpnLastCheckAt": now, "lastFailureAt": 0})
+        return
+    if status == "down":
+        save_state({"vpnStatus": "down", "vpnDownSince": state.get("vpnDownSince") or now,
+                    "vpnLastCheckAt": now})
+        return
+    down_since = state.get("vpnDownSince") or now
+    if now - int(down_since) < 180:
+        save_state({"vpnStatus": "down", "vpnSince": down_since, "vpnDownSince": down_since,
+                    "vpnLastCheckAt": now})
+        return
+    log_event("vpn_down", "", "", False, "E2E не проходит 3 минуты подряд, VPN недоступен")
+    save_state({"vpnStatus": "down", "vpnSince": down_since, "vpnDownSince": None,
+                "vpnLastCheckAt": now})
+
+
 def probe_ok(host):
     if not host or host not in CANDIDATES:
         return False
@@ -390,15 +439,17 @@ def cycle():
     CANDIDATES = load_candidates()
     state = load_state()
     current = state.get("currentTarget") or CFG["currentTarget"]
+    healthy = e2e_ok()
+    record_vpn_state(healthy, state)
+    if healthy:
+        current = current_target_from_disk() or current
+        save_state({"currentTarget": current, "originalTarget": CFG["originalTarget"]})
+        return
     try:
         if time.time() - float(state.get("lastFailureAt") or 0) < 600:
             return
     except Exception:
         pass
-    if e2e_ok():
-        current = current_target_from_disk() or current
-        save_state({"currentTarget": current, "originalTarget": CFG["originalTarget"]})
-        return
     if probe_ok(current):
         log_skip(current, "current target reachable; E2E failure has another cause")
         return
@@ -416,7 +467,9 @@ def cycle():
             continue
         log_event("switch", previous, candidate, None, "E2E failed and current target unreachable")
         time.sleep(10)
-        if e2e_ok():
+        switched_ok = e2e_ok()
+        record_vpn_state(switched_ok, load_state())
+        if switched_ok:
             log_event("result", previous, candidate, True, "E2E restored")
             save_state({"currentTarget": candidate, "originalTarget": original})
             return
@@ -472,11 +525,7 @@ function b64(value: string): string {
 }
 
 export function buildCoverAutoInstallScript(files: Record<string, string>): string {
-  const lines = [
-    'set -Eeuo pipefail',
-    `dir=${COVER_AUTO_DIR}`,
-    'install -d -m 0700 "$dir"'
-  ];
+  const lines = ['set -Eeuo pipefail', `dir=${COVER_AUTO_DIR}`, 'install -d -m 0700 "$dir"'];
   for (const [name, content] of Object.entries(files)) {
     lines.push(`base64 -d > "$dir/${name}" <<'CASCADE_B64_EOF'`);
     lines.push(b64(content));
@@ -524,7 +573,7 @@ printf 'CASCADE_AGENT_INSTALLED='; [[ -f /etc/systemd/system/${COVER_AUTO_SERVIC
 printf 'CASCADE_AGENT_VERSION='; python3 -c 'import json; print(json.load(open("${COVER_AUTO_DIR}/config.json")).get("agentVersion", 0))' 2>/dev/null || echo 0
 printf 'CASCADE_AGENT_STATE='; cat ${COVER_AUTO_DIR}/state.json 2>/dev/null || echo '{}'
 echo CASCADE_AGENT_EVENTS_BEGIN
-tail -n 100 ${COVER_AUTO_DIR}/events.jsonl 2>/dev/null
+tail -n 200 ${COVER_AUTO_DIR}/events.jsonl 2>/dev/null
 echo CASCADE_AGENT_EVENTS_END
 `;
 }

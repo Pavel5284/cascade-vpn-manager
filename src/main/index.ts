@@ -17,7 +17,8 @@ let lastBackgroundHealth = 0;
 let ipLogSyncBusy = false;
 let lastIpLogSync = 0;
 
-const transientSocketError = /This socket has been ended by the other party|write after end|ECONNRESET|EPIPE|socket hang up|other side closed/i;
+const transientSocketError =
+  /This socket has been ended by the other party|write after end|ECONNRESET|EPIPE|socket hang up|other side closed/i;
 
 // Third-party SSH/socket streams can race with request aborts. A transient
 // socket error must not take down the entire desktop app; unknown exceptions
@@ -60,8 +61,8 @@ function createWindow(): void {
       contextIsolation: true,
       sandbox: true,
       webSecurity: true,
-      allowRunningInsecureContent: false
-    }
+      allowRunningInsecureContent: false,
+    },
   });
 
   mainWindow.once('ready-to-show', () => mainWindow?.show());
@@ -77,7 +78,11 @@ function createWindow(): void {
     const devUrl = getDevRendererUrl();
     const allowedDevOrigin = devUrl ? new URL(devUrl).origin : '';
     let allowed = url === rendererFile;
-    try { if (allowedDevOrigin && new URL(url).origin === allowedDevOrigin) allowed = true; } catch { /* invalid URL remains blocked */ }
+    try {
+      if (allowedDevOrigin && new URL(url).origin === allowedDevOrigin) allowed = true;
+    } catch {
+      /* invalid URL remains blocked */
+    }
     if (!allowed) event.preventDefault();
   });
 
@@ -93,7 +98,9 @@ function createWindow(): void {
     });
   }
 
-  mainWindow.on('closed', () => { mainWindow = null; });
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
 }
 
 app.whenReady().then(() => {
@@ -113,10 +120,16 @@ app.whenReady().then(() => {
     if (Date.now() - lastBackgroundHealth < Math.max(15, settings.monitorIntervalSec) * 1000) return;
     backgroundHealthBusy = true;
     lastBackgroundHealth = Date.now();
-    void services.monitor.serverHealth()
-      .then((report) => services.autoRecovery.recover(report))
+    void services.monitor
+      .serverHealth()
+      .then(async (report) => {
+        await services.autoRecovery.recover(report);
+        mainWindow?.webContents.send('vpn:availability-changed');
+      })
       .catch(() => undefined)
-      .finally(() => { backgroundHealthBusy = false; });
+      .finally(() => {
+        backgroundHealthBusy = false;
+      });
   }, 15_000);
   monitorTimer.unref();
 
@@ -129,13 +142,18 @@ app.whenReady().then(() => {
     if (Date.now() - lastIpLogSync < ipLogIntervalMs) return;
     ipLogSyncBusy = true;
     lastIpLogSync = Date.now();
-    void services.deploy.syncClientIpLog()
+    void services.deploy
+      .syncClientIpLog()
       .catch(() => undefined)
-      .finally(() => { ipLogSyncBusy = false; });
+      .finally(() => {
+        ipLogSyncBusy = false;
+      });
   }, 30_000);
   ipLogTimer.unref();
 
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(); });
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
 });
 
 app.on('before-quit', () => {
@@ -143,4 +161,6 @@ app.on('before-quit', () => {
   if (ipLogTimer) clearInterval(ipLogTimer);
   store?.close();
 });
-app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') app.quit();
+});

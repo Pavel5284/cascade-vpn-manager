@@ -1,6 +1,7 @@
 export type ServerRole = 'main' | 'aux' | 'aux-standby' | 'retired';
 export type ServerStatus = 'new' | 'provisioning' | 'ready' | 'degraded' | 'down' | 'retired';
-export type PageId = 'dashboard' | 'servers' | 'wizard' | 'routing' | 'monitor' | 'clients' | 'security' | 'logs' | 'settings';
+export type PageId =
+  'dashboard' | 'servers' | 'wizard' | 'routing' | 'monitor' | 'clients' | 'security' | 'logs' | 'settings';
 
 export type SniTarget = 'client' | 'aux';
 
@@ -120,6 +121,10 @@ export interface AppEvent {
   level: 'info' | 'success' | 'warning' | 'error';
   title: string;
   message: string;
+}
+
+export interface VpnAvailabilityEvent extends AppEvent {
+  kind: 'up' | 'down';
 }
 
 export interface CascadeSettings {
@@ -361,9 +366,37 @@ export interface ServerHealthReport {
   checkedAt: number;
 }
 
+/** One server's interface counters sampled over a short passive window. */
+export interface LinkSpeedSample {
+  serverId: string;
+  host: string;
+  role: string;
+  ok: boolean;
+  iface?: string;
+  /** Received bytes per second over the sampling window. */
+  rxBps: number;
+  /** Sent bytes per second over the sampling window. */
+  txBps: number;
+  error?: string;
+  checkedAt: number;
+}
+
+/** Passive MAIN ↔ AUX throughput estimate derived from interface counters. */
+export interface LinkThroughputReport {
+  ok: boolean;
+  /** Estimated MAIN → AUX rate in bytes per second. */
+  mainToAuxBps: number;
+  /** Estimated AUX → MAIN rate in bytes per second. */
+  auxToMainBps: number;
+  main?: LinkSpeedSample;
+  aux?: LinkSpeedSample;
+  error?: string;
+  checkedAt: number;
+}
+
 export interface CoverAutoEvent {
   ts: number;
-  action: 'switch' | 'result' | 'rollback' | 'skip';
+  action: 'switch' | 'result' | 'rollback' | 'skip' | 'vpn_up' | 'vpn_down';
   from: string;
   to: string;
   ok: boolean | null;
@@ -413,7 +446,7 @@ export const DEFAULT_CASCADE_SETTINGS: CascadeSettings = {
   dnsRouting: false,
   forceDirectDomains: ['vk.com', 'userapi.com', 'yandex.com', 'yandex.net', 'yastatic.net', 'mycdn.me'],
   forceAuxDomains: [],
-  fallbackToMain: false
+  fallbackToMain: false,
 };
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -424,20 +457,21 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   autoCoverTarget: false,
   serverSideCoverAuto: false,
   startMinimized: false,
-  autoStart: false
+  autoStart: false,
 };
 
-export const COVER_TARGET_CANDIDATES = [
-  'timeweb.com',
-  'yandex.ru',
-  'wildberries.ru',
-  '2gis.ru'
-];
+export const COVER_TARGET_CANDIDATES = ['timeweb.com', 'yandex.ru', 'wildberries.ru', '2gis.ru'];
 
 /** Custom pool wins; timeweb.com and the current client SNI are always pinned. */
-export function resolveCoverTargetCandidates(settings: Pick<CascadeSettings, 'coverTargetCandidates'> & { clientSni?: string }): string[] {
-  const custom = (settings.coverTargetCandidates ?? []).map((value) => value.trim().toLowerCase()).filter(Boolean);
+export function resolveCoverTargetCandidates(
+  settings: Pick<CascadeSettings, 'coverTargetCandidates'> & { clientSni?: string },
+): string[] {
+  const custom = (settings.coverTargetCandidates ?? [])
+    .map((value) => value.trim().toLowerCase())
+    .filter(Boolean);
   const base = custom.length ? custom : COVER_TARGET_CANDIDATES;
-  const pinned = [settings.clientSni?.trim().toLowerCase(), 'timeweb.com'].filter((value): value is string => Boolean(value));
+  const pinned = [settings.clientSni?.trim().toLowerCase(), 'timeweb.com'].filter((value): value is string =>
+    Boolean(value),
+  );
   return [...new Set([...pinned, ...base])];
 }

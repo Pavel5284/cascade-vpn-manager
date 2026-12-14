@@ -1,20 +1,42 @@
 import { spawn } from 'node:child_process';
 import net from 'node:net';
 import os from 'node:os';
-import type { LinkCheck, ManagedClientSummary, PingResult, ServerHealthReport, ServerMetrics, ServerRecord } from '@shared/types';
+import type {
+  LinkCheck,
+  LinkSpeedSample,
+  LinkThroughputReport,
+  ManagedClientSummary,
+  PingResult,
+  ServerHealthReport,
+  ServerMetrics,
+  ServerRecord,
+} from '@shared/types';
 import { Store, redact } from './store';
 import { SecretStore } from './secretStore';
 import { SshService } from './sshService';
 import { DEPLOY_SECRET_PREFIX, type DeploymentSecrets } from './deployService';
 import { buildMainCascadeE2eScript } from '../builders/mainE2e';
+import {
+  buildInterfaceCountersScript,
+  computeInterfaceSpeed,
+  estimateLinkRates,
+  parseInterfaceCounters,
+} from '../builders/linkSpeed';
+import {
+  initialVpnAvailability,
+  updateVpnAvailability,
+  type VpnAvailabilityState,
+} from '../builders/vpnAvailability';
 import { explainDomain } from '../builders/mainRouting';
 
 export class MonitorService {
+  private readonly availabilityByProfile = new Map<string, VpnAvailabilityState>();
+
   constructor(
     private readonly store: Store,
     private readonly ssh: SshService,
     private readonly secrets: SecretStore,
-    private readonly panelClients?: () => Promise<ManagedClientSummary[]>
+    private readonly panelClients?: () => Promise<ManagedClientSummary[]>,
   ) {}
 
   async tcp(host: string, port: number, timeoutMs = 3000): Promise<PingResult> {
@@ -23,7 +45,9 @@ export class MonitorService {
       const socket = net.createConnection({ host, port });
       let done = false;
       const finish = (ok: boolean, detail: string) => {
-        if (done) return; done = true; socket.destroy();
+        if (done) return;
+        done = true;
+        socket.destroy();
         resolve({ target: `${host}:${port}`, kind: 'tcp', ok, rttMs: Date.now() - started, detail });
       };
       socket.setTimeout(timeoutMs);
@@ -39,33 +63,72 @@ export class MonitorService {
   async ping(host: string, count = 4): Promise<PingResult> {
     const windows = os.platform() === 'win32';
     const args = windows ? ['-n', String(count), '-w', '900', host] : ['-c', String(count), '-W', '1', host];
-    const started = Date.now();
     return new Promise((resolve) => {
       const child = spawn('ping', args, { shell: false, windowsHide: true });
-      let output = ''; let settled = false;
-      const timer = setTimeout(() => { if (!settled) { settled = true; child.kill(); resolve({ target: host, kind: 'icmp', ok: false, lossPct: 100, detail: 'Таймаут ICMP ping' }); } }, 7000);
-      child.stdout.on('data', (chunk: Buffer) => { output += chunk.toString(); });
-      child.stderr.on('data', (chunk: Buffer) => { output += chunk.toString(); });
+      let output = '';
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          child.kill();
+          resolve({ target: host, kind: 'icmp', ok: false, lossPct: 100, detail: 'Таймаут ICMP ping' });
+        }
+      }, 7000);
+      child.stdout.on('data', (chunk: Buffer) => {
+        output += chunk.toString();
+      });
+      child.stderr.on('data', (chunk: Buffer) => {
+        output += chunk.toString();
+      });
       child.on('error', (error) => {
-        if (settled) return; settled = true; clearTimeout(timer);
-        resolve({ target: host, kind: 'icmp', ok: false, lossPct: 100, detail: `Не удалось запустить ping: ${error.message}` });
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({
+          target: host,
+          kind: 'icmp',
+          ok: false,
+          lossPct: 100,
+          detail: `Не удалось запустить ping: ${error.message}`,
+        });
       });
       child.on('close', () => {
-        if (settled) return; settled = true; clearTimeout(timer);
-        const times = [...output.matchAll(/(?:time|время)\s*[=<]?\s*([\d.]+)\s*(?:ms|мс)/gi)].map((m) => Number(m[1])).filter(Number.isFinite);
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const times = [...output.matchAll(/(?:time|время)\s*[=<]?\s*([\d.]+)\s*(?:ms|мс)/gi)]
+          .map((m) => Number(m[1]))
+          .filter(Number.isFinite);
         const received = times.length;
         const lossPct = Math.round(((count - Math.min(count, received)) / count) * 100);
-        const avg = received ? Math.round(times.reduce((sum, value) => sum + value, 0) / received * 10) / 10 : undefined;
-        resolve({ target: host, kind: 'icmp', ok: received > 0, rttMs: avg, lossPct, detail: received ? `${received}/${count} ответов, среднее ${avg} мс` : 'Нет ICMP-ответов' });
+        const avg = received
+          ? Math.round((times.reduce((sum, value) => sum + value, 0) / received) * 10) / 10
+          : undefined;
+        resolve({
+          target: host,
+          kind: 'icmp',
+          ok: received > 0,
+          rttMs: avg,
+          lossPct,
+          detail: received ? `${received}/${count} ответов, среднее ${avg} мс` : 'Нет ICMP-ответов',
+        });
       });
     });
   }
 
   async serverMetrics(server: ServerRecord): Promise<ServerMetrics> {
     const checkedAt = Date.now();
-    const base: ServerMetrics = { serverId: server.id, host: server.host, role: server.role, ok: false, checkedAt };
+    const base: ServerMetrics = {
+      serverId: server.id,
+      host: server.host,
+      role: server.role,
+      ok: false,
+      checkedAt,
+    };
     try {
-      const { stdout } = await this.ssh.exec(server.id, `set -Eeuo pipefail
+      const { stdout } = await this.ssh.exec(
+        server.id,
+        `set -Eeuo pipefail
 cores=$(nproc 2>/dev/null || echo 1)
 load1=$(awk '{print $1}' /proc/loadavg 2>/dev/null || echo 0)
 cpu=$(awk -v l="$load1" -v c="$cores" 'BEGIN { if (c < 1) c = 1; printf "%.0f", (l / c) * 100 }')
@@ -89,16 +152,19 @@ echo "CASCADE_HOSTNAME=$host"
 echo "CASCADE_MACHINE_ID=$machine"
 echo "CASCADE_UPTIME=$up"
 echo "CASCADE_LOAD=$(cat /proc/loadavg 2>/dev/null | awk '{print $1, $2, $3}')"
-echo "CASCADE_SERVICES=\${services# }"`, 15000);
+echo "CASCADE_SERVICES=\${services# }"`,
+        15000,
+      );
       const values = parseKeyValues(stdout);
       const memParts = (values.CASCADE_MEM ?? '').split(/\s+/).map(Number);
       const memUsed = memParts[0] ?? 0;
       const memTotal = memParts[1] ?? 0;
       return {
-        ...base, ok: true,
+        ...base,
+        ok: true,
         cpuLoadPct: Number(values.CASCADE_CPU) || 0,
         cpuCores: Number(values.CASCADE_CORES) || undefined,
-        memUsedPct: memTotal > 0 ? Math.round(memUsed / memTotal * 100) : undefined,
+        memUsedPct: memTotal > 0 ? Math.round((memUsed / memTotal) * 100) : undefined,
         memTotalMb: memTotal > 0 ? memTotal : undefined,
         diskUsedPct: Number(values.CASCADE_DISK) || undefined,
         diskFreeGb: Number(values.CASCADE_DISK_FREE) || undefined,
@@ -107,7 +173,7 @@ echo "CASCADE_SERVICES=\${services# }"`, 15000);
         machineId: values.CASCADE_MACHINE_ID || undefined,
         uptimeHours: Number(values.CASCADE_UPTIME) || undefined,
         loadAverage: values.CASCADE_LOAD || undefined,
-        services: values.CASCADE_SERVICES || undefined
+        services: values.CASCADE_SERVICES || undefined,
       };
     } catch (error) {
       return { ...base, error: error instanceof Error ? error.message : String(error) };
@@ -139,11 +205,22 @@ echo CASCADE_FLOW_IP=$(curl -fsS --max-time 15 --socks5-hostname 127.0.0.1:10819
       const expected = aux.host.trim();
       const ok = !!ip && ip === expected;
       return {
-        target, kind: 'reality-handshake', ok,
-        detail: ok ? `Данные идут через AUX, внешний IP ${ip}` : ip ? `Внешний IP ${ip} не совпадает с AUX ${expected}` : 'Проба через AUX не вернула IP'
+        target,
+        kind: 'reality-handshake',
+        ok,
+        detail: ok
+          ? `Данные идут через AUX, внешний IP ${ip}`
+          : ip
+            ? `Внешний IP ${ip} не совпадает с AUX ${expected}`
+            : 'Проба через AUX не вернула IP',
       };
     } catch (error) {
-      return { target, kind: 'reality-handshake', ok: false, detail: error instanceof Error ? error.message : String(error) };
+      return {
+        target,
+        kind: 'reality-handshake',
+        ok: false,
+        detail: error instanceof Error ? error.message : String(error),
+      };
     }
   }
 
@@ -164,7 +241,11 @@ echo CASCADE_FLOW_IP=$(curl -fsS --max-time 15 --socks5-hostname 127.0.0.1:10819
   /** Best-effort context from MAIN when the full client chain fails: whether
    * MAIN itself has internet, whether the client port is listening, and the
    * relevant part of the panel log. Never returns raw credentials. */
-  private async mainFailureContext(main: ServerRecord, clientPort: number, clientSni: string): Promise<string> {
+  private async mainFailureContext(
+    main: ServerRecord,
+    clientPort: number,
+    clientSni: string,
+  ): Promise<string> {
     const port = Number.isInteger(clientPort) ? clientPort : 443;
     const sni = /^[a-zA-Z0-9.-]+$/.test(clientSni) ? clientSni : 'timeweb.com';
     const script = `set -u
@@ -200,7 +281,7 @@ printf 'CASCADE_LISTEN='; ss -H -ltn "sport = :${port}" 2>/dev/null | head -n 3 
         inbound ? `inbound MAIN: ${redact(inbound)}` : 'inbound MAIN: нет данных',
         `x-ui: ${status}`,
         `порт ${port}: ${listen ? redact(listen) : 'нет слушателя'}`,
-        log ? `журнал MAIN: ${redact(log.slice(-400))}` : 'журнал MAIN: значимых строк не найдено'
+        log ? `журнал MAIN: ${redact(log.slice(-400))}` : 'журнал MAIN: значимых строк не найдено',
       ].join('; ');
     } catch (error) {
       return `доп. диагностика MAIN недоступна: ${redact(error instanceof Error ? error.message : String(error))}`;
@@ -217,38 +298,66 @@ printf 'CASCADE_LISTEN='; ss -H -ltn "sport = :${port}" 2>/dev/null | head -n 3 
   async clientChainFlow(main: ServerRecord, aux: ServerRecord): Promise<PingResult> {
     const target = `${main.host} · клиент → AUX (${aux.host})`;
     const started = Date.now();
-    const fail = (detail: string): PingResult => ({ target, kind: 'client-e2e', ok: false, rttMs: Date.now() - started, detail });
+    const fail = (detail: string): PingResult => ({
+      target,
+      kind: 'client-e2e',
+      ok: false,
+      rttMs: Date.now() - started,
+      detail,
+    });
     try {
       const cascade = this.store.getCascade();
       const settings = cascade?.settings;
       const raw = cascade ? await this.secrets.get(`${DEPLOY_SECRET_PREFIX}${cascade.id}`) : undefined;
-      const snapshot: DeploymentSecrets | undefined = raw ? JSON.parse(raw) as DeploymentSecrets : undefined;
+      const snapshot: DeploymentSecrets | undefined = raw
+        ? (JSON.parse(raw) as DeploymentSecrets)
+        : undefined;
       const missing: string[] = [];
       if (!settings) missing.push('настроек каскада');
       if (!snapshot?.clientUuid) missing.push('UUID клиента');
       if (!snapshot?.clientPublicKey) missing.push('публичного Reality-ключа клиента');
       if (!snapshot?.clientShortId) missing.push('shortId клиента');
-      if (missing.length) return fail(`Клиентская E2E-проверка невозможна: нет ${missing.join(', ')}. Завершите активацию каскада заново.`);
+      if (missing.length)
+        return fail(
+          `Клиентская E2E-проверка невозможна: нет ${missing.join(', ')}. Завершите активацию каскада заново.`,
+        );
 
       const input = {
         clientPort: settings!.clientPort,
         clientUuid: snapshot!.clientUuid,
         clientPublicKey: snapshot!.clientPublicKey,
         clientShortId: snapshot!.clientShortId,
-        clientSni: settings!.clientSni
+        clientSni: settings!.clientSni,
       };
       const run = async (flow: 'xtls-rprx-vision' | '') => {
         const script = buildMainCascadeE2eScript({ ...input, flow });
         const result = await this.ssh.execScript(main.id, script, 60000, { allowNonZeroExit: true });
         const ip = (result.stdout.match(/^CASCADE_E2E_CLIENT_IP=(\S+)$/m)?.[1] ?? '').trim();
         const exit = result.stderr.match(/CASCADE_E2E_EXIT=(\d+)/)?.[1];
-        return { ok: result.code === 0 && result.stdout.includes('CASCADE_E2E_OK=1') && ip === aux.host.trim(), ip, exit, output: result.stderr || result.stdout || '' };
+        return {
+          ok: result.code === 0 && result.stdout.includes('CASCADE_E2E_OK=1') && ip === aux.host.trim(),
+          ip,
+          exit,
+          output: result.stderr || result.stdout || '',
+        };
       };
       const primary = await run('xtls-rprx-vision');
-      if (primary.ok) return { target, kind: 'client-e2e', ok: true, rttMs: Date.now() - started, detail: `Клиентский Reality-handshake прошёл, данные идут через AUX, внешний IP ${primary.ip}` };
+      if (primary.ok)
+        return {
+          target,
+          kind: 'client-e2e',
+          ok: true,
+          rttMs: Date.now() - started,
+          detail: `Клиентский Reality-handshake прошёл, данные идут через AUX, внешний IP ${primary.ip}`,
+        };
       const routing = explainDomain('api.ipify.org', settings!);
-      const exitHint = primary.exit ? `curl exit ${primary.exit}${primary.exit === '28' ? ' — таймаут' : ''}` : 'код выхода неизвестен';
-      if (primary.ip) return fail(`Клиент через MAIN получил внешний IP ${primary.ip}, а не AUX ${aux.host}. Роутинг api.ipify.org: ${routing.route}. Проверьте routing/fail-closed на MAIN.`);
+      const exitHint = primary.exit
+        ? `curl exit ${primary.exit}${primary.exit === '28' ? ' — таймаут' : ''}`
+        : 'код выхода неизвестен';
+      if (primary.ip)
+        return fail(
+          `Клиент через MAIN получил внешний IP ${primary.ip}, а не AUX ${aux.host}. Роутинг api.ipify.org: ${routing.route}. Проверьте routing/fail-closed на MAIN.`,
+        );
       const fallback = await run('');
       const panel = await this.panelClientContext(snapshot!.clientUuid);
       const flowVerdict = fallback.ok
@@ -256,20 +365,97 @@ printf 'CASCADE_LISTEN='; ss -H -ltn "sport = :${port}" 2>/dev/null | head -n 3 
         : 'повтор без flow тоже не прошёл — причина не в flow, проверьте ключи/SNI и журнал MAIN';
       const context = await this.mainFailureContext(main, settings!.clientPort, settings!.clientSni);
       const reason = redact(primary.output.trim().slice(-240));
-      return fail(`Клиентский Reality-handshake через MAIN не прошёл: ${exitHint}; ${panel}; роутинг api.ipify.org: ${routing.route}; ${flowVerdict}; ${context}. Журнал тестового клиента: ${reason}`);
+      return fail(
+        `Клиентский Reality-handshake через MAIN не прошёл: ${exitHint}; ${panel}; роутинг api.ipify.org: ${routing.route}; ${flowVerdict}; ${context}. Журнал тестового клиента: ${reason}`,
+      );
     } catch (error) {
-      return fail(`Клиентская E2E-проверка завершилась ошибкой: ${redact(error instanceof Error ? error.message : String(error))}`);
+      return fail(
+        `Клиентская E2E-проверка завершилась ошибкой: ${redact(error instanceof Error ? error.message : String(error))}`,
+      );
     }
   }
 
   /** Лёгкий опрос ресурсов: только CPU/RAM/диск/аптайм по SSH, без E2E-проб. */
   async serverMetricsBatch(): Promise<ServerMetrics[]> {
-    const servers = this.store.listServers().filter((server) => server.role === 'main' || server.role === 'aux');
+    const servers = this.store
+      .listServers()
+      .filter((server) => server.role === 'main' || server.role === 'aux');
     return Promise.all(servers.map((server) => this.serverMetrics(server)));
   }
 
+  /** Read one server's interface counters and turn them into bytes per second. */
+  private async interfaceSpeed(server: ServerRecord): Promise<LinkSpeedSample> {
+    const checkedAt = Date.now();
+    const base: LinkSpeedSample = {
+      serverId: server.id,
+      host: server.host,
+      role: server.role,
+      ok: false,
+      rxBps: 0,
+      txBps: 0,
+      checkedAt,
+    };
+    try {
+      const { stdout } = await this.ssh.exec(server.id, buildInterfaceCountersScript(), 15000);
+      const parsed = parseInterfaceCounters(stdout);
+      if (!parsed)
+        throw new Error('сервер не вернул счётчики интерфейса (нет default route или /proc/net/dev)');
+      const speed = computeInterfaceSpeed(parsed.samples);
+      if (!speed) throw new Error('не удалось вычислить скорость по счётчикам');
+      return { ...base, ok: true, iface: speed.iface, rxBps: speed.rxBps, txBps: speed.txBps };
+    } catch (error) {
+      return { ...base, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  /**
+   * Passive throughput estimate for the MAIN ↔ AUX link. It only reads
+   * interface counters over SSH, so it generates no traffic and does not
+   * compete with clients for bandwidth.
+   */
+  /** Write an event only when the VPN's up/down state actually changes. */
+  private recordAvailability(report: ServerHealthReport): void {
+    const profileId = this.store.getActiveProfile()?.id ?? 'default';
+    const previous = this.availabilityByProfile.get(profileId) ?? initialVpnAvailability(report.checkedAt);
+    const transition = updateVpnAvailability(previous, report, report.checkedAt);
+    this.availabilityByProfile.set(profileId, transition.state);
+    if (transition.event && transition.message) {
+      this.store.addVpnAvailabilityEvent(transition.event, transition.message);
+    }
+  }
+
+  async linkThroughput(): Promise<LinkThroughputReport> {
+    const checkedAt = Date.now();
+    const servers = this.store
+      .listServers()
+      .filter((server) => server.role === 'main' || server.role === 'aux');
+    const main = servers.find((server) => server.role === 'main');
+    const aux = servers.find((server) => server.role === 'aux');
+    if (!main || !aux) {
+      return {
+        ok: false,
+        mainToAuxBps: 0,
+        auxToMainBps: 0,
+        error: 'В профиле нет пары серверов MAIN и AUX.',
+        checkedAt,
+      };
+    }
+    const [mainSample, auxSample] = await Promise.all([this.interfaceSpeed(main), this.interfaceSpeed(aux)]);
+    const ok = mainSample.ok && auxSample.ok;
+    if (!ok) {
+      const error = [mainSample, auxSample]
+        .filter((sample) => !sample.ok)
+        .map((sample) => `${sample.role} ${sample.host}: ${sample.error ?? 'нет данных'}`)
+        .join('; ');
+      return { ok, mainToAuxBps: 0, auxToMainBps: 0, main: mainSample, aux: auxSample, error, checkedAt };
+    }
+    return { ok, ...estimateLinkRates(mainSample, auxSample), main: mainSample, aux: auxSample, checkedAt };
+  }
+
   async serverHealth(): Promise<ServerHealthReport> {
-    const servers = this.store.listServers().filter((server) => server.role === 'main' || server.role === 'aux');
+    const servers = this.store
+      .listServers()
+      .filter((server) => server.role === 'main' || server.role === 'aux');
     const main = servers.find((server) => server.role === 'main');
     const aux = servers.find((server) => server.role === 'aux');
     const metrics = await this.serverMetricsBatch();
@@ -279,11 +465,20 @@ printf 'CASCADE_LISTEN='; ss -H -ltn "sport = :${port}" 2>/dev/null | head -n 3 
     const pathFailures = [flow, clientFlow].filter((item): item is PingResult => !!item && !item.ok);
     const verdict = failed.length
       ? `${failed.length} сервер(ов) недоступны по SSH: ${failed.map((item) => item.host).join(', ')}.`
-      : pathFailures.length ? `Серверы доступны, но сквозной канал не подтверждён: ${pathFailures.map((item) => item.detail).join('; ')}`
-      : 'Серверы доступны, данные идут через AUX, включая клиентский Reality-handshake.';
+      : pathFailures.length
+        ? `Серверы доступны, но сквозной канал не подтверждён: ${pathFailures.map((item) => item.detail).join('; ')}`
+        : 'Серверы доступны, данные идут через AUX, включая клиентский Reality-handshake.';
     const ok = failed.length === 0 && pathFailures.length === 0;
-    const report: ServerHealthReport = { servers: metrics, flow, clientFlow, ok, verdict, checkedAt: Date.now() };
+    const report: ServerHealthReport = {
+      servers: metrics,
+      flow,
+      clientFlow,
+      ok,
+      verdict,
+      checkedAt: Date.now(),
+    };
     this.store.addEvent(ok ? 'success' : 'warning', 'Состояние серверов', verdict);
+    this.recordAvailability(report);
     return report;
   }
 
@@ -301,13 +496,25 @@ printf 'CASCADE_LISTEN='; ss -H -ltn "sport = :${port}" 2>/dev/null | head -n 3 
       }
       // SSH is deliberately checked only on an explicit user action, never in background polling.
       const ssh = await this.ssh.testConnection(main.id);
-      results.push({ target: `${main.host}:${main.sshPort}`, kind: 'ssh', ok: ssh.ok, rttMs: ssh.latencyMs, detail: ssh.message });
+      results.push({
+        target: `${main.host}:${main.sshPort}`,
+        kind: 'ssh',
+        ok: ssh.ok,
+        rttMs: ssh.latencyMs,
+        detail: ssh.message,
+      });
     }
     if (aux) {
       const icmp = await this.ping(aux.host);
       results.push(icmp);
       const ssh = await this.ssh.testConnection(aux.id);
-      results.push({ target: `${aux.host}:${aux.sshPort}`, kind: 'ssh', ok: ssh.ok, rttMs: ssh.latencyMs, detail: ssh.message });
+      results.push({
+        target: `${aux.host}:${aux.sshPort}`,
+        kind: 'ssh',
+        ok: ssh.ok,
+        rttMs: ssh.latencyMs,
+        detail: ssh.message,
+      });
     }
     if (main && aux) {
       const auxPort = cascadeSettings?.auxPort ?? 443;
@@ -318,45 +525,113 @@ printf 'CASCADE_LISTEN='; ss -H -ltn "sport = :${port}" 2>/dev/null | head -n 3 
       if (remoteAux && remoteSni) {
         const endpoint = `${remoteAux.includes(':') ? `[${remoteAux}]` : remoteAux}:${auxPort}`;
         const probe = `timeout 3 bash -c '</dev/tcp/${remoteAux}/${auxPort}' && echo TCP_OK || echo TCP_FAIL; timeout 5 openssl s_client -connect '${endpoint}' -servername '${remoteSni}' -brief </dev/null 2>&1 | head -n 8`;
-        const viaMain = await this.ssh.exec(main.id, `bash -lc ${shellQuote(probe)}`, 10000).catch((e) => ({ stdout: '', stderr: (e as Error).message, code: 1 }));
+        const viaMain = await this.ssh
+          .exec(main.id, `bash -lc ${shellQuote(probe)}`, 10000)
+          .catch((e) => ({ stdout: '', stderr: (e as Error).message, code: 1 }));
         const tcpOk = viaMain.stdout.includes('TCP_OK');
         const tlsOk = /Protocol version:|CONNECTION ESTABLISHED|Ciphersuite:/i.test(viaMain.stdout);
-        results.push({ target: `${main.host} → ${aux.host}:${auxPort}`, kind: 'tcp', ok: tcpOk, detail: tcpOk ? 'MAIN достигает AUX по TCP' : 'MAIN не может открыть TCP до AUX: ' + (viaMain.stderr || viaMain.stdout || 'нет ответа').slice(0, 160) });
-        results.push({ target: `${main.host} → ${aux.host}:${auxPort} · SNI ${auxSni}`, kind: 'reality-handshake', ok: tcpOk && tlsOk, detail: !tcpOk ? 'TLS-проба невозможна: TCP-порт недоступен' : tlsOk ? 'TLS-проба на порту и SNI получила ответ; это не подтверждает REALITY-аутентификацию или E2E-маршрутизацию' : 'TCP работает, но TLS-проба не получила ожидаемый ответ; проверьте Xray и SNI' });
+        results.push({
+          target: `${main.host} → ${aux.host}:${auxPort}`,
+          kind: 'tcp',
+          ok: tcpOk,
+          detail: tcpOk
+            ? 'MAIN достигает AUX по TCP'
+            : 'MAIN не может открыть TCP до AUX: ' +
+              (viaMain.stderr || viaMain.stdout || 'нет ответа').slice(0, 160),
+        });
+        results.push({
+          target: `${main.host} → ${aux.host}:${auxPort} · SNI ${auxSni}`,
+          kind: 'reality-handshake',
+          ok: tcpOk && tlsOk,
+          detail: !tcpOk
+            ? 'TLS-проба невозможна: TCP-порт недоступен'
+            : tlsOk
+              ? 'TLS-проба на порту и SNI получила ответ; это не подтверждает REALITY-аутентификацию или E2E-маршрутизацию'
+              : 'TCP работает, но TLS-проба не получила ожидаемый ответ; проверьте Xray и SNI',
+        });
       } else {
-        const reason = 'Удалённая shell-проба MAIN → AUX поддерживает IPv4 или DNS-имя; для IPv6 остаются локальные ICMP/TCP/SSH-проверки.';
-        results.push({ target: `${main.host} → ${aux.host}:${auxPort}`, kind: 'tcp', ok: false, detail: reason });
-        results.push({ target: `${main.host} → ${aux.host}:${auxPort} · SNI ${auxSni}`, kind: 'reality-handshake', ok: false, detail: reason });
+        const reason =
+          'Удалённая shell-проба MAIN → AUX поддерживает IPv4 или DNS-имя; для IPv6 остаются локальные ICMP/TCP/SSH-проверки.';
+        results.push({
+          target: `${main.host} → ${aux.host}:${auxPort}`,
+          kind: 'tcp',
+          ok: false,
+          detail: reason,
+        });
+        results.push({
+          target: `${main.host} → ${aux.host}:${auxPort} · SNI ${auxSni}`,
+          kind: 'reality-handshake',
+          ok: false,
+          detail: reason,
+        });
       }
       // TLS/SNI above only proves a cover handshake; this one authenticates with the real client keys.
       results.push(await this.clientChainFlow(main, aux));
       if (remoteMain) {
-        const reverse = await this.ssh.exec(aux.id, `ping -c 2 -W 1 '${remoteMain}'`, 5000).then((r) => r.code === 0).catch(() => false);
-        results.push({ target: `${aux.host} → ${main.host}`, kind: 'icmp', ok: reverse, detail: reverse ? 'AUX достигает MAIN по ICMP' : 'Обратный ICMP не проходит; возможна фильтрация' });
+        const reverse = await this.ssh
+          .exec(aux.id, `ping -c 2 -W 1 '${remoteMain}'`, 5000)
+          .then((r) => r.code === 0)
+          .catch(() => false);
+        results.push({
+          target: `${aux.host} → ${main.host}`,
+          kind: 'icmp',
+          ok: reverse,
+          detail: reverse ? 'AUX достигает MAIN по ICMP' : 'Обратный ICMP не проходит; возможна фильтрация',
+        });
       } else {
-        results.push({ target: `${aux.host} → ${main.host}`, kind: 'icmp', ok: false, detail: 'Удалённая ICMP-проба из AUX пока поддерживает IPv4 или DNS-имя; IPv6 можно проверить локально.' });
+        results.push({
+          target: `${aux.host} → ${main.host}`,
+          kind: 'icmp',
+          ok: false,
+          detail:
+            'Удалённая ICMP-проба из AUX пока поддерживает IPv4 или DNS-имя; IPv6 можно проверить локально.',
+        });
       }
     }
     const failed = results.filter((result) => !result.ok);
     let verdict = 'Связность в проверенных направлениях в норме.';
     if (failed.length) {
-      const localMain = results.filter((r) => r.kind !== 'client-e2e' && r.target.startsWith(main?.host ?? '___'));
+      const localMain = results.filter(
+        (r) => r.kind !== 'client-e2e' && r.target.startsWith(main?.host ?? '___'),
+      );
       const mainAux = results.find((r) => r.kind === 'tcp' && r.target.includes(' → '));
       const mainAuxReality = results.find((r) => r.kind === 'reality-handshake');
       const clientE2e = results.find((r) => r.kind === 'client-e2e');
       const mainIcmp = main ? results.find((r) => r.kind === 'icmp' && r.target === main.host) : undefined;
-      const mainTcp = main ? results.find((r) => r.kind === 'tcp' && r.target === `${main.host}:${cascadeSettings?.clientPort ?? 443}`) : undefined;
-      const mainSsh = main ? results.find((r) => r.kind === 'ssh' && r.target.startsWith(`${main.host}:`)) : undefined;
-      if (main && mainIcmp?.ok && mainTcp && !mainTcp.ok) verdict = 'MAIN отвечает по сети, но клиентский порт недоступен. Проверьте Xray/3x-ui, firewall и порт inbound.';
-      else if (main && mainIcmp && !mainIcmp.ok && mainSsh && !mainSsh.ok) verdict = 'MAIN не отвечает по ICMP и SSH. Проверьте IP и состояние VPS в панели провайдера.';
-      else if (main && aux && mainAux && !mainAux.ok && !mainAux.detail.includes('IPv6')) verdict = 'Проблема на участке MAIN → AUX: TCP-порт недоступен. Проверьте Xray и firewall на AUX или замените AUX.';
-      else if (main && aux && mainAuxReality && !mainAuxReality.ok && !mainAuxReality.detail.includes('IPv6')) verdict = 'MAIN достигает AUX по TCP, но TLS/REALITY-проба не прошла. Проверьте SNI, ключи и конфигурацию Xray на AUX.';
-      else if (clientE2e && !clientE2e.ok) verdict = `Клиентский Reality-handshake через MAIN не прошёл: ${clientE2e.detail}`;
-      else if (main && localMain.length && localMain.every((r) => !r.ok)) verdict = 'MAIN недоступен с этого компьютера. Проверьте сервер в панели провайдера.';
+      const mainTcp = main
+        ? results.find(
+            (r) => r.kind === 'tcp' && r.target === `${main.host}:${cascadeSettings?.clientPort ?? 443}`,
+          )
+        : undefined;
+      const mainSsh = main
+        ? results.find((r) => r.kind === 'ssh' && r.target.startsWith(`${main.host}:`))
+        : undefined;
+      if (main && mainIcmp?.ok && mainTcp && !mainTcp.ok)
+        verdict =
+          'MAIN отвечает по сети, но клиентский порт недоступен. Проверьте Xray/3x-ui, firewall и порт inbound.';
+      else if (main && mainIcmp && !mainIcmp.ok && mainSsh && !mainSsh.ok)
+        verdict = 'MAIN не отвечает по ICMP и SSH. Проверьте IP и состояние VPS в панели провайдера.';
+      else if (main && aux && mainAux && !mainAux.ok && !mainAux.detail.includes('IPv6'))
+        verdict =
+          'Проблема на участке MAIN → AUX: TCP-порт недоступен. Проверьте Xray и firewall на AUX или замените AUX.';
+      else if (main && aux && mainAuxReality && !mainAuxReality.ok && !mainAuxReality.detail.includes('IPv6'))
+        verdict =
+          'MAIN достигает AUX по TCP, но TLS/REALITY-проба не прошла. Проверьте SNI, ключи и конфигурацию Xray на AUX.';
+      else if (clientE2e && !clientE2e.ok)
+        verdict = `Клиентский Reality-handshake через MAIN не прошёл: ${clientE2e.detail}`;
+      else if (main && localMain.length && localMain.every((r) => !r.ok))
+        verdict = 'MAIN недоступен с этого компьютера. Проверьте сервер в панели провайдера.';
       else verdict = `${failed.length} проверок завершились ошибкой. Подробности приведены в таблице.`;
     }
-    for (const result of results) this.store.savePing('manual', result.kind, result.ok, result.rttMs, result.lossPct, result.detail);
-    const report: LinkCheck = { id: cryptoRandomId(), label: 'Ручная проверка связности', results, verdict, checkedAt: Date.now() };
+    for (const result of results)
+      this.store.savePing('manual', result.kind, result.ok, result.rttMs, result.lossPct, result.detail);
+    const report: LinkCheck = {
+      id: cryptoRandomId(),
+      label: 'Ручная проверка связности',
+      results,
+      verdict,
+      checkedAt: Date.now(),
+    };
     this.store.addEvent(failed.length ? 'warning' : 'success', 'Проверка связности', verdict);
     return report;
   }
@@ -370,6 +645,12 @@ function parseKeyValues(output: string): Record<string, string> {
   }
   return result;
 }
-function safeHost(host: string): string { return /^[a-zA-Z0-9.-]+$/.test(host) ? host : ''; }
-function shellQuote(value: string): string { return `'${value.replace(/'/g, `'\\''`)}'`; }
-function cryptoRandomId(): string { return `${Date.now()}-${Math.random().toString(16).slice(2)}`; }
+function safeHost(host: string): string {
+  return /^[a-zA-Z0-9.-]+$/.test(host) ? host : '';
+}
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+function cryptoRandomId(): string {
+  return `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}

@@ -18,6 +18,7 @@ import type {
   DeployInspection,
   DeployProgress,
   AuxDeployState,
+  AuxPrecheckReport,
   MainDeployState,
   Stage3DeployState,
   SniProbeResult,
@@ -94,9 +95,10 @@ export interface CascadeApi {
     applySni(target: SniTarget, sni: string): Promise<CascadeRecord>;
     applyCoverTarget(target: string): Promise<{ previousTarget: string; target: string; sni: string }>;
     saveCoverPool(candidates: string[]): Promise<boolean>;
-    coverAutoInstall(intervalSec: number): Promise<CoverAutoStatus>;
+    coverAutoInstall(intervalSec: number, autoFailoverAux?: boolean): Promise<CoverAutoStatus>;
     coverAutoUninstall(): Promise<CoverAutoStatus>;
     coverAutoStatus(): Promise<CoverAutoStatus>;
+    onCoverAutoUpdated(listener: (status: CoverAutoStatus) => void): () => void;
     coverAutoTestSwitch(): Promise<{
       previousTarget: string;
       target: string;
@@ -111,6 +113,8 @@ export interface CascadeApi {
       newMainId: string,
       runHardening: boolean,
     ): Promise<{ main: MainDeployState; stage3: Stage3DeployState }>;
+    precheckAux(newAuxId: string): Promise<AuxPrecheckReport>;
+    replaceAux(newAuxId: string): Promise<{ aux: AuxDeployState; stage3: Stage3DeployState }>;
     exposePanel(): Promise<PanelAccess>;
     onProgress(listener: (progress: DeployProgress) => void): () => void;
     getHardeningPreview(): Promise<{ ssh: string; fail2ban: string; sysctl: string; firewall: string }>;
@@ -137,6 +141,8 @@ export interface CascadeApi {
     /** Только события «VPN упал / поднялся» из журнала. */
     vpnAvailability(): Promise<VpnAvailabilityEvent[]>;
     onVpnAvailability(listener: () => void): () => void;
+    /** Background auto-recovery or AUX failover note shown as a toast. */
+    onRecoveryNote(listener: (note: string) => void): () => void;
     pingNow(): Promise<LinkCheck>;
     tcp(host: string, port: number): Promise<{ ok: boolean; rttMs?: number; message: string }>;
   };

@@ -12,10 +12,13 @@ let secrets: SecretStore | null = null;
 let ssh: SshService | null = null;
 let monitorTimer: NodeJS.Timeout | null = null;
 let ipLogTimer: NodeJS.Timeout | null = null;
+let coverAutoSyncTimer: NodeJS.Timeout | null = null;
 let backgroundHealthBusy = false;
 let lastBackgroundHealth = 0;
 let ipLogSyncBusy = false;
 let lastIpLogSync = 0;
+let coverAutoSyncBusy = false;
+let lastCoverAutoSync = 0;
 
 const transientSocketError =
   /This socket has been ended by the other party|write after end|ECONNRESET|EPIPE|socket hang up|other side closed/i;
@@ -24,7 +27,7 @@ const transientSocketError =
 // socket error must not take down the entire desktop app; unknown exceptions
 // still surface through the standard error dialog and stop the process.
 process.on('uncaughtException', (error) => {
-  const message = error instanceof Error ? error.message : String(error);
+  const message = error.message || String(error);
   if (transientSocketError.test(message)) {
     console.error('[main] suppressed transient socket error:', message);
     return;
@@ -123,7 +126,8 @@ app.whenReady().then(() => {
     void services.monitor
       .serverHealth()
       .then(async (report) => {
-        await services.autoRecovery.recover(report);
+        const note = await services.autoRecovery.recover(report);
+        if (note) mainWindow?.webContents.send('auto-recovery:note', note);
         mainWindow?.webContents.send('vpn:availability-changed');
       })
       .catch(() => undefined)
@@ -151,6 +155,27 @@ app.whenReady().then(() => {
   }, 30_000);
   ipLogTimer.unref();
 
+  // Keep the desktop view and app journal in sync with the server-side agent
+  // even when background health monitoring is disabled.
+  coverAutoSyncTimer = setInterval(() => {
+    if (!store || coverAutoSyncBusy) return;
+    const settings = store.getSettings();
+    if (!settings.serverSideCoverAuto || !store.getCascade()) return;
+    if (Date.now() - lastCoverAutoSync < Math.max(15, settings.monitorIntervalSec) * 1000) return;
+    coverAutoSyncBusy = true;
+    lastCoverAutoSync = Date.now();
+    void services.deploy
+      .getCoverAutoStatus()
+      .then((status) => {
+        mainWindow?.webContents.send('cover-auto:updated', status);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        coverAutoSyncBusy = false;
+      });
+  }, 15_000);
+  coverAutoSyncTimer.unref();
+
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
@@ -159,6 +184,7 @@ app.whenReady().then(() => {
 app.on('before-quit', () => {
   if (monitorTimer) clearInterval(monitorTimer);
   if (ipLogTimer) clearInterval(ipLogTimer);
+  if (coverAutoSyncTimer) clearInterval(coverAutoSyncTimer);
   store?.close();
 });
 app.on('window-all-closed', () => {

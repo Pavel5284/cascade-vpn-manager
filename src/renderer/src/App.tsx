@@ -49,6 +49,7 @@ import { useAppStore } from './store/useAppStore';
 import type {
   AppSettings,
   AuxDeployState,
+  AuxPrecheckReport,
   CascadeSettings,
   CoverAutoStatus,
   DeployInfo,
@@ -149,6 +150,9 @@ export default function App() {
   const [showReplaceMain, setShowReplaceMain] = useState(false);
   const [replaceMainId, setReplaceMainId] = useState('');
   const [replaceMainHardening, setReplaceMainHardening] = useState(true);
+  const [showReplaceAux, setShowReplaceAux] = useState(false);
+  const [replaceAuxId, setReplaceAuxId] = useState('');
+  const [auxPrecheck, setAuxPrecheck] = useState<AuxPrecheckReport | null>(null);
   const [hostInspection, setHostInspection] = useState<HostKeyInspection | null>(null);
   const [pendingServerId, setPendingServerId] = useState<string | null>(null);
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
@@ -219,7 +223,18 @@ export default function App() {
     setDeployInfo(currentDeployInfo);
     useAppStore.getState().setProfiles(profileList);
     useAppStore.getState().setProfile(currentProfile);
-    setCoverAutoStatus(coverStatus);
+    await applyCoverAutoUpdate(coverStatus);
+  }
+
+  async function applyCoverAutoUpdate(status: CoverAutoStatus | null) {
+    if (!status) return;
+    setCoverAutoStatus(status);
+    const [eventList, currentCascade] = await Promise.all([
+      window.cascade.events.list().catch(() => null),
+      window.cascade.cascades.get().catch(() => null),
+    ]);
+    if (eventList) setEvents(eventList);
+    if (currentCascade) setCascade(currentCascade);
   }
 
   useEffect(() => {
@@ -227,6 +242,15 @@ export default function App() {
     let mounted = true;
     const unsubscribe = window.cascade.deploy.onProgress((progress) => {
       if (mounted) setDeployProgress((items) => [...items.slice(-39), progress]);
+    });
+    const unsubscribeCover = window.cascade.deploy.onCoverAutoUpdated((status) => {
+      if (mounted) void applyCoverAutoUpdate(status);
+    });
+    const unsubscribeRecovery = window.cascade.monitor.onRecoveryNote((note) => {
+      if (!mounted) return;
+      const failed = /не удалось|невозможно|отложено|отключено|не найден/i.test(note);
+      notify(failed ? 'warning' : 'success', `Авто-восстановление: ${note}`);
+      void refresh().catch(() => undefined);
     });
     void window.cascade.deploy
       .info()
@@ -255,6 +279,8 @@ export default function App() {
     return () => {
       mounted = false;
       unsubscribe();
+      unsubscribeCover();
+      unsubscribeRecovery();
     };
   }, []);
   useEffect(() => {
@@ -414,6 +440,46 @@ export default function App() {
       setShowReplaceMain(false);
       await refresh();
       notify('success', `MAIN заменён. Stage 2: ${result.main.message} Stage 3: ${result.stage3.message}`);
+    } catch (error) {
+      await refresh().catch(() => undefined);
+      notify('error', errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function precheckAuxCandidate() {
+    if (!replaceAuxId) return;
+    setBusy(true);
+    setAuxPrecheck(null);
+    try {
+      const report = await window.cascade.deploy.precheckAux(replaceAuxId);
+      setAuxPrecheck(report);
+      if (!report.ok) notify('warning', 'Новый AUX не прошёл предварительную проверку.');
+    } catch (error) {
+      notify('error', errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function replaceAux() {
+    if (!replaceAuxId) return;
+    const target = servers.find((server) => server.id === replaceAuxId);
+    if (!target) return;
+    if (
+      !window.confirm(
+        `Заменить AUX на ${target.label} (${target.host})?${target.role === 'retired' ? '\n\nСервер сейчас выведен и будет возвращён в роль AUX.' : ''}\n\nНовый AUX пройдёт Preflight, харденинг и установку Xray. До переключения MAIN приложение проверит реальный проход данных MAIN → новый AUX. MAIN останется на месте, клиентские ключи, UUID, shortId и ссылки не изменятся. Outbound MAIN будет переключён на новый AUX, старый AUX станет retired.\n\nПродолжить?`,
+      )
+    )
+      return;
+    setBusy(true);
+    try {
+      const result = await window.cascade.deploy.replaceAux(replaceAuxId);
+      setShowReplaceAux(false);
+      setAuxPrecheck(null);
+      await refresh();
+      notify('success', `AUX заменён. Stage 1: ${result.aux.message} Stage 3: ${result.stage3.message}`);
     } catch (error) {
       await refresh().catch(() => undefined);
       notify('error', errorText(error));
@@ -808,8 +874,7 @@ export default function App() {
       const report = await window.cascade.monitor.serverHealth();
       setServerHealth(report);
       setVpnEvents(await window.cascade.monitor.vpnAvailability());
-      const status = await window.cascade.deploy.coverAutoStatus().catch(() => null);
-      if (status) setCoverAutoStatus(status);
+      await applyCoverAutoUpdate(await window.cascade.deploy.coverAutoStatus().catch(() => null));
       notify(
         report.ok ? 'success' : 'warning',
         report.recoveryNote ? `${report.verdict} ${report.recoveryNote}` : report.verdict,
@@ -883,8 +948,7 @@ export default function App() {
   async function refreshCoverAuto() {
     setBusy(true);
     try {
-      const status = await window.cascade.deploy.coverAutoStatus().catch(() => null);
-      if (status) setCoverAutoStatus(status);
+      await applyCoverAutoUpdate(await window.cascade.deploy.coverAutoStatus().catch(() => null));
     } finally {
       setBusy(false);
     }
@@ -895,13 +959,14 @@ export default function App() {
     await refresh();
   }
 
-  async function installCoverAuto(intervalSec: number) {
+  async function installCoverAuto(intervalSec: number, autoFailoverAux?: boolean) {
     setBusy(true);
     try {
-      const status = await window.cascade.deploy.coverAutoInstall(intervalSec);
+      const status = await window.cascade.deploy.coverAutoInstall(intervalSec, autoFailoverAux);
       setCoverAutoStatus(status);
+      const latestSettings = await window.cascade.app.getSettings().catch(() => settings);
       const next = {
-        ...settings,
+        ...latestSettings,
         monitorIntervalSec: intervalSec,
         serverSideCoverAuto: true,
         autoCoverTarget: false,
@@ -946,8 +1011,7 @@ export default function App() {
     setBusy(true);
     try {
       const result = await window.cascade.deploy.coverAutoTestSwitch();
-      const status = await window.cascade.deploy.coverAutoStatus().catch(() => null);
-      if (status) setCoverAutoStatus(status);
+      await applyCoverAutoUpdate(await window.cascade.deploy.coverAutoStatus().catch(() => null));
       await refresh();
       notify(
         result.e2e?.ok ? 'success' : 'warning',
@@ -970,8 +1034,7 @@ export default function App() {
     setBusy(true);
     try {
       const result = await window.cascade.deploy.coverAutoRollback();
-      const status = await window.cascade.deploy.coverAutoStatus().catch(() => null);
-      if (status) setCoverAutoStatus(status);
+      await applyCoverAutoUpdate(await window.cascade.deploy.coverAutoStatus().catch(() => null));
       await refresh();
       notify(
         'warning',
@@ -1310,6 +1373,20 @@ export default function App() {
                 onReplaceMain={() => {
                   setReplaceMainId('');
                   setShowReplaceMain(true);
+                }}
+                canReplaceAux={Boolean(
+                  cascade &&
+                  servers.some(
+                    (server) =>
+                      (server.role === 'aux' || server.role === 'aux-standby' || server.role === 'retired') &&
+                      server.id !== cascade.auxServerId &&
+                      server.hostKeyFingerprint,
+                  ),
+                )}
+                onReplaceAux={() => {
+                  setReplaceAuxId('');
+                  setAuxPrecheck(null);
+                  setShowReplaceAux(true);
                 }}
                 onAdd={() => {
                   setServerDraft(initialDraft);
@@ -1655,6 +1732,123 @@ export default function App() {
               >
                 Заменить и развернуть
               </ActionButton>
+            </Stack>
+          </Stack>
+        </Modal>
+      )}
+
+      {showReplaceAux && (
+        <Modal
+          title="Заменить AUX"
+          subtitle="Клиентские ключи, UUID, shortId и MAIN сохраняются; старый AUX выводится из каскада, а ранее выведенный сервер можно вернуть в AUX."
+          onClose={() => {
+            setShowReplaceAux(false);
+            setAuxPrecheck(null);
+          }}
+        >
+          <Stack spacing={2}>
+            <SelectField
+              label="Новый AUX"
+              value={replaceAuxId}
+              onChange={(e) => {
+                setReplaceAuxId(e.target.value);
+                setAuxPrecheck(null);
+              }}
+            >
+              <option value="">Выберите сервер с ролью AUX, «Резервный AUX» или «Выведен»</option>
+              {servers
+                .filter(
+                  (server) =>
+                    (server.role === 'aux' || server.role === 'aux-standby' || server.role === 'retired') &&
+                    server.id !== cascade?.auxServerId &&
+                    server.hostKeyFingerprint,
+                )
+                .map((server) => (
+                  <option key={server.id} value={server.id}>
+                    {server.label} — {server.host}
+                    {server.role === 'retired' ? ' · Выведен, вернуть в AUX' : ''}
+                  </option>
+                ))}
+            </SelectField>
+            <Notice severity="warning">
+              Новый AUX пройдёт Stage 1 (Preflight, харденинг, Xray и firewall только для IP MAIN).
+              После Stage 1 и до переключения MAIN приложение проверит реальный проход данных MAIN → новый AUX.
+              Затем MAIN переключит outbound aux на новый адрес и выполнит сквозную проверку E2E. Старый AUX
+              станет retired. Если выбран выведенный сервер, он будет возвращён в роль AUX и снова пройдёт Stage 1.
+              Клиентские ссылки и ключи не меняются.
+            </Notice>
+            {auxPrecheck && (
+              <>
+                <Notice severity={auxPrecheck.ok ? 'success' : 'error'}>{auxPrecheck.message}</Notice>
+                <Stack spacing={0} divider={<Divider />} sx={{ maxHeight: 300, overflowY: 'auto', pr: 0.5 }}>
+                  {auxPrecheck.checks.map((check) => (
+                    <Stack key={check.key} direction="row" spacing={1.5} sx={{ alignItems: 'flex-start', py: 1 }}>
+                      <Box
+                        sx={{
+                          color:
+                            check.ok === true
+                              ? 'success.main'
+                              : check.ok === 'warning'
+                                ? 'warning.main'
+                                : 'error.main',
+                          display: 'flex',
+                          pt: 0.25,
+                        }}
+                      >
+                        {check.ok === true ? <CheckCircle2 size={17} /> : <AlertTriangle size={17} />}
+                      </Box>
+                      <Box sx={{ flex: 1, minWidth: 0 }}>
+                        <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                          {check.label}
+                        </Typography>
+                        {check.detail && (
+                          <Typography variant="caption" color="text.secondary" sx={{ display: 'block' }}>
+                            {check.detail}
+                          </Typography>
+                        )}
+                      </Box>
+                      <Typography
+                        variant="caption"
+                        color="text.secondary"
+                        sx={{ textAlign: 'right', maxWidth: '45%' }}
+                      >
+                        {check.value}
+                      </Typography>
+                    </Stack>
+                  ))}
+                </Stack>
+              </>
+            )}
+            <Stack direction="row" spacing={1} sx={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}>
+              <ActionButton
+                variant="outlined"
+                action="precheck-aux"
+                startIcon={<ShieldCheck size={16} />}
+                onClick={() => void precheckAuxCandidate()}
+                disabled={!replaceAuxId}
+              >
+                Проверить новый AUX
+              </ActionButton>
+              <Stack direction="row" spacing={1}>
+                <Button
+                  variant="outlined"
+                  onClick={() => {
+                    setShowReplaceAux(false);
+                    setAuxPrecheck(null);
+                  }}
+                >
+                  Отмена
+                </Button>
+                <ActionButton
+                  variant="contained"
+                  action="replace-aux"
+                  startIcon={<ArrowRight size={16} />}
+                  onClick={() => void replaceAux()}
+                  disabled={!replaceAuxId}
+                >
+                  Заменить и развернуть
+                </ActionButton>
+              </Stack>
             </Stack>
           </Stack>
         </Modal>

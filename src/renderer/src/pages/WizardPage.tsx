@@ -64,6 +64,48 @@ interface RankedCandidate {
   avgLatency: number;
 }
 
+function settingValuesEqual(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+  }
+  return false;
+}
+
+function cascadeSettingsEqual(a: CascadeSettings, b: CascadeSettings): boolean {
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]) as Set<keyof CascadeSettings>;
+  for (const key of keys) {
+    if (!settingValuesEqual(a[key], b[key])) return false;
+  }
+  return true;
+}
+
+/**
+ * Apply values that changed in the saved cascade without discarding fields the
+ * operator has already edited locally (e.g. a typed but unsaved SNI).
+ */
+function mergeCascadeSettings(
+  current: CascadeSettings,
+  previousBase: CascadeSettings | null,
+  incoming: CascadeSettings,
+): CascadeSettings {
+  if (!previousBase) return { ...incoming };
+  const merged: Record<string, unknown> = { ...incoming };
+  const keys = new Set([
+    ...Object.keys(incoming),
+    ...Object.keys(current),
+    ...Object.keys(previousBase),
+  ]);
+  for (const key of keys) {
+    const currentValue = (current as unknown as Record<string, unknown>)[key];
+    const baseValue = (previousBase as unknown as Record<string, unknown>)[key];
+    if (!settingValuesEqual(currentValue, baseValue)) {
+      merged[key] = currentValue;
+    }
+  }
+  return merged as unknown as CascadeSettings;
+}
+
 export function WizardPage({
   profileName,
   servers,
@@ -112,6 +154,14 @@ export function WizardPage({
   );
   const [auxId, setAuxId] = useState(cascade?.auxServerId ?? servers.find((s) => s.role === 'aux')?.id ?? '');
   const [form, setForm] = useState<CascadeSettings>(cascade?.settings ?? { ...DEFAULT_CASCADE_SETTINGS });
+  const syncedSettings = useRef<CascadeSettings | null>(cascade?.settings ?? null);
+  const syncedSelection = useRef({
+    mainId,
+    auxId,
+    cascadeMainId: cascade?.mainServerId ?? null,
+    cascadeAuxId: cascade?.auxServerId ?? null,
+  });
+  const selectionEdited = useRef({ main: false, aux: false });
   const [advanced, setAdvanced] = useState(false);
   const [clientProbe, setClientProbe] = useState<SniProbeResult | null>(null);
   const [auxProbe, setAuxProbe] = useState<SniProbeResult | null>(null);
@@ -136,9 +186,40 @@ export function WizardPage({
     ok: boolean;
   } | null>(null);
   const [rankResults, setRankResults] = useState<RankedCandidate[]>([]);
+  const [autoAddedDomains, setAutoAddedDomains] = useState<string[]>([]);
   const rankCancelled = useRef(false);
   const resolvedCandidates = resolveCoverTargetCandidates(form);
+  const resolvedCandidateSet = new Set(resolvedCandidates);
 
+  // Background cover-auto sync updates cascade.settings (including clientCoverTarget
+  // and auxSni). Keep the wizard in sync with those server-side changes while
+  // preserving fields the operator has edited but not saved yet.
+  useEffect(() => {
+    if (!cascade) return;
+    const previousBase = syncedSettings.current;
+    if (previousBase !== cascade.settings) {
+      syncedSettings.current = cascade.settings;
+      setForm((current) => {
+        const merged = mergeCascadeSettings(current, previousBase, cascade.settings);
+        return cascadeSettingsEqual(current, merged) ? current : merged;
+      });
+    }
+    const selection = syncedSelection.current;
+    if (selection.cascadeMainId !== cascade.mainServerId) {
+      if (!selectionEdited.current.main) {
+        selection.mainId = cascade.mainServerId;
+        setMainId(cascade.mainServerId);
+      }
+      selection.cascadeMainId = cascade.mainServerId;
+    }
+    if (selection.cascadeAuxId !== cascade.auxServerId) {
+      if (!selectionEdited.current.aux) {
+        selection.auxId = cascade.auxServerId;
+        setAuxId(cascade.auxServerId);
+      }
+      selection.cascadeAuxId = cascade.auxServerId;
+    }
+  }, [cascade]);
   useEffect(() => {
     const main = servers.find((server) => server.id === mainId);
     if (main) setScanCidrMain((previous) => previous || defaultCidr(main.host));
@@ -201,6 +282,7 @@ export function WizardPage({
     useAppStore.getState().setBusy(true);
     rankCancelled.current = false;
     setRankResults([]);
+    setAutoAddedDomains([]);
     setScanProgress(null);
     setProbeProgress(null);
     try {
@@ -258,7 +340,9 @@ export function WizardPage({
       const top = ranked.filter((item) => item.score > 0).slice(0, 20);
       if (top.length) {
         const domains = top.map((item) => item.domain);
-        setForm({ ...form, coverTargetCandidates: domains });
+        setAutoAddedDomains(domains);
+        setCandidateResults([]);
+        setForm((current) => ({ ...current, coverTargetCandidates: domains }));
         const saved = await window.cascade.deploy.saveCoverPool(domains).catch(() => false);
         await onRefreshCascade().catch(() => undefined);
         useAppStore
@@ -287,8 +371,10 @@ export function WizardPage({
     void window.cascade.scan.cancel().catch(() => undefined);
   }
   function addRankedCandidate(domain: string) {
-    const base = form.coverTargetCandidates ?? COVER_TARGET_CANDIDATES;
-    setForm({ ...form, coverTargetCandidates: [...new Set([...base, domain])] });
+    setForm((current) => {
+      const base = current.coverTargetCandidates ?? COVER_TARGET_CANDIDATES;
+      return { ...current, coverTargetCandidates: [...new Set([...base, domain])] };
+    });
     setCandidateResults([]);
   }
   async function savePoolOnMain() {
@@ -342,7 +428,16 @@ export function WizardPage({
                 sx={{ alignItems: { xs: 'stretch', sm: 'center' } }}
               >
                 <Box sx={{ flex: 1, minWidth: 0 }}>
-                  <SelectField label="MAIN" value={mainId} onChange={(e) => setMainId(e.target.value)}>
+                  <SelectField
+                    label="MAIN"
+                    value={mainId}
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      setMainId(value);
+                      syncedSelection.current.mainId = value;
+                      selectionEdited.current.main = Boolean(cascade && value !== cascade.mainServerId);
+                    }}
+                  >
                     <option value="">Выберите MAIN</option>
                     {mainOptions.map((s) => (
                       <option key={s.id} value={s.id}>
@@ -377,7 +472,16 @@ export function WizardPage({
                 sx={{ alignItems: { xs: 'stretch', sm: 'center' } }}
               >
                 <Box sx={{ flex: 1, minWidth: 0 }}>
-                  <SelectField label="AUX" value={auxId} onChange={(e) => setAuxId(e.target.value)}>
+                  <SelectField
+                    label="AUX"
+                    value={auxId}
+                    onChange={(e) => {
+                      const value = e.target.value;
+                      setAuxId(value);
+                      syncedSelection.current.auxId = value;
+                      selectionEdited.current.aux = Boolean(cascade && value !== cascade.auxServerId);
+                    }}
+                  >
                     <option value="">Выберите AUX</option>
                     {auxOptions.map((s) => (
                       <option key={s.id} value={s.id}>
@@ -526,9 +630,10 @@ export function WizardPage({
                   Шаг 1 · Подбор SNI по соседству
                 </Typography>
                 <Typography variant="caption" color="text.secondary" component="div" sx={{ mb: 1.5 }}>
-                  Сканирует /24 вокруг MAIN и AUX, проверяет каждый домен с обоих серверов и добавляет 20
-                  лучших в пул. Дальше выберите домены в карточках ниже. Запускается с этого компьютера, не с
-                  VPS.
+                  Сканирует /24 вокруг MAIN и AUX, проверяет каждый домен с обоих серверов и автоматически
+                  добавляет 20 лучших в пул (сохраняя в профиле и на MAIN). Отмечать их вручную не нужно;
+                  кнопка «В пул» остаётся только для доменов ниже топ-20. Дальше выберите домены в карточках
+                  ниже. Запускается с этого компьютера, не с VPS.
                 </Typography>
                 <Grid container spacing={1.5}>
                   <Grid size={{ xs: 12, sm: 4 }}>
@@ -581,39 +686,72 @@ export function WizardPage({
                 )}
                 {rankResults.length > 0 && (
                   <Stack spacing={0.75} sx={{ mt: 1.5 }}>
-                    {rankResults.slice(0, 30).map((item) => (
-                      <Paper variant="outlined" key={item.domain} sx={{ p: 1, px: 1.5 }}>
-                        <Stack
-                          direction={{ xs: 'column', md: 'row' }}
-                          spacing={1}
-                          sx={{ alignItems: { xs: 'flex-start', md: 'center' } }}
-                        >
-                          <Typography
-                            variant="body2"
-                            sx={{ fontFamily: 'monospace', flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}
+                    <Notice severity={autoAddedDomains.length ? 'success' : 'info'}>
+                      {autoAddedDomains.length
+                        ? `Топ-${autoAddedDomains.length} автоматически добавлены в пул и сохранены на MAIN. Кликать по ним не нужно — кнопка «В пул» доступна только для остальных найденных доменов.`
+                        : 'Автоматически добавлять нечего: ни один домен не прошёл проверку с MAIN/AUX.'}
+                    </Notice>
+                    {rankResults.slice(0, 30).map((item) => {
+                      const inPool = resolvedCandidateSet.has(item.domain);
+                      const autoAdded = autoAddedDomains.includes(item.domain);
+                      return (
+                        <Paper variant="outlined" key={item.domain} sx={{ p: 1, px: 1.5 }}>
+                          <Stack
+                            direction={{ xs: 'column', md: 'row' }}
+                            spacing={1}
+                            sx={{ alignItems: { xs: 'flex-start', md: 'center' } }}
                           >
-                            {item.domain}
-                          </Typography>
-                          <StatusChip
-                            tone={item.score > 0 ? 'green' : 'red'}
-                            label={item.score === 2 ? 'MAIN+AUX' : item.score === 1 ? '1 сервер' : 'нет'}
-                          />
-                          <Typography variant="caption" color="text.secondary">
-                            MAIN:{' '}
-                            {item.main
-                              ? item.main.ok
-                                ? `OK ${item.main.latencyMs ?? '—'} мс`
-                                : 'FAIL'
-                              : '—'}{' '}
-                            · AUX:{' '}
-                            {item.aux ? (item.aux.ok ? `OK ${item.aux.latencyMs ?? '—'} мс` : 'FAIL') : '—'}
-                          </Typography>
-                          <Button size="small" onClick={() => addRankedCandidate(item.domain)}>
-                            В пул
-                          </Button>
-                        </Stack>
-                      </Paper>
-                    ))}
+                            <Typography
+                              variant="body2"
+                              sx={{ fontFamily: 'monospace', flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}
+                            >
+                              {item.domain}
+                            </Typography>
+                            <StatusChip
+                              tone={item.score > 0 ? 'green' : 'red'}
+                              label={item.score === 2 ? 'MAIN+AUX' : item.score === 1 ? '1 сервер' : 'нет'}
+                            />
+                            <Typography variant="caption" color="text.secondary">
+                              MAIN:{' '}
+                              {item.main
+                                ? item.main.ok
+                                  ? `OK ${item.main.latencyMs ?? '—'} мс`
+                                  : 'FAIL'
+                                : '—'}{' '}
+                              · AUX:{' '}
+                              {item.aux
+                                ? item.aux.ok
+                                  ? `OK ${item.aux.latencyMs ?? '—'} мс`
+                                  : 'FAIL'
+                                : '—'}
+                            </Typography>
+                            {inPool ? (
+                              <Typography
+                                variant="caption"
+                                color="success.main"
+                                sx={{
+                                  display: 'inline-flex',
+                                  alignItems: 'center',
+                                  gap: 0.5,
+                                  whiteSpace: 'nowrap',
+                                }}
+                              >
+                                <Check size={14} />
+                                {autoAdded ? 'добавлен автоматически' : 'уже в пуле'}
+                              </Typography>
+                            ) : (
+                              <Button
+                                size="small"
+                                startIcon={<Plus size={14} />}
+                                onClick={() => addRankedCandidate(item.domain)}
+                              >
+                                В пул
+                              </Button>
+                            )}
+                          </Stack>
+                        </Paper>
+                      );
+                    })}
                   </Stack>
                 )}
               </Paper>
@@ -737,8 +875,8 @@ export function WizardPage({
                     Пул кандидатов SNI / cover target
                   </Typography>
                   <Typography variant="caption" color="text.secondary">
-                    Один домен в строке. timeweb.com и текущий clientSni закреплены и добавляются
-                    автоматически.
+                    Один домен в строке. Текущий clientSni сохраняется в пуле автоматически, а timeweb.com
+                    добавляется последним — только как резервный вариант после остальных кандидатов.
                   </Typography>
                 </Box>
                 <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>

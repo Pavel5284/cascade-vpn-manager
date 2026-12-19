@@ -42,15 +42,21 @@ export function registerIpc(
   ssh: SshService,
 ): { monitor: MonitorService; autoRecovery: AutoRecoveryService; deploy: DeployService } {
   const servers = new ServerService(store, secrets, ssh);
-  const deploy = new DeployService(store, ssh, secrets, (progress) =>
-    getMainWindow()?.webContents.send('deploy:progress', progress),
+  const sniScanner = new SniScannerService();
+  const deploy = new DeployService(
+    store,
+    ssh,
+    secrets,
+    (progress) => getMainWindow()?.webContents.send('deploy:progress', progress),
+    sniScanner,
   );
   const monitor = new MonitorService(store, ssh, secrets, () => deploy.listPanelClients());
   const backup = new BackupService(store, secrets);
-  const sniScanner = new SniScannerService();
   const autoRecovery = new AutoRecoveryService(store, {
     probe: (serverId, sni) => deploy.probeSni(serverId, sni),
     applyCoverTarget: (target) => deploy.applyClientCoverTarget(target),
+    applyAuxSni: (sni) => deploy.applySni('aux', sni),
+    replaceAux: (standbyId) => deploy.replaceAuxServer(standbyId),
   });
   const profiles = new ProfileService(store, secrets);
   const stateSync = new StateSyncService(store, secrets, ssh, profiles);
@@ -69,11 +75,23 @@ export function registerIpc(
     });
   };
 
+  const eligibleStandbySignature = () => store.listServers()
+    .filter((server) => server.role === 'aux-standby' && Boolean(server.hostKeyFingerprint))
+    .map((server) => [server.id, server.host, server.sshPort, server.sshUser, server.hostKeyFingerprint].join('\u0000'))
+    .sort()
+    .join('\n');
+
   handle('app:version', () => app.getVersion());
   handle('app:getSettings', () => store.getSettings());
-  handle('app:saveSettings', (_event, raw) => {
+  handle('app:saveSettings', async (_event, raw) => {
     const value = settingsSchema.parse(raw);
+    const previous = store.getSettings();
+    const failoverChanged = Boolean(previous.autoFailoverAux) !== Boolean(value.autoFailoverAux);
+    const intervalChanged = previous.monitorIntervalSec !== value.monitorIntervalSec;
     store.saveSettings(value);
+    if ((failoverChanged || intervalChanged) && value.serverSideCoverAuto) {
+      await deploy.syncCoverAutoAgent();
+    }
   });
   handle('app:cryptoAvailable', () => secrets.isPersistentEncryptionAvailable());
   handle('state:saveToMain', async () => stateSync.saveToMain());
@@ -94,22 +112,44 @@ export function registerIpc(
 
   handle('servers:list', () => servers.list());
   handle('servers:save', async (_event, raw) => {
+    const standbyBefore = eligibleStandbySignature();
     const record = await servers.save(serverDraftSchema.parse(raw));
     const cascade = store.getCascade();
     if (cascade?.mainServerId === record.id) await deploy.syncClientShareAddress(record.publicHost);
+    if (eligibleStandbySignature() !== standbyBefore && store.getSettings().serverSideCoverAuto) {
+      await deploy.syncCoverAutoAgent();
+    }
     return record;
   });
-  handle('servers:remove', (_event, raw) => {
+  handle('servers:remove', async (_event, raw) => {
     const { id } = serverIdSchema.parse(raw);
+    const standbyBefore = eligibleStandbySignature();
+    const cascade = store.getCascade();
+    const server = store.getServer(id);
+    if (
+      cascade &&
+      server &&
+      server.hostKeyFingerprint &&
+      (cascade.auxServerId === id || server.role === 'aux' || server.role === 'aux-standby')
+    ) {
+      await deploy.cleanupCoverAutoAuxOnServer(id);
+    }
     servers.remove(id);
+    if (eligibleStandbySignature() !== standbyBefore && store.getSettings().serverSideCoverAuto) {
+      await deploy.syncCoverAutoAgent();
+    }
   });
   handle('servers:inspectHost', (_event, raw) => {
     const { id } = serverIdSchema.parse(raw);
     return servers.inspectHost(id);
   });
-  handle('servers:trustHostKey', (_event, raw) => {
+  handle('servers:trustHostKey', async (_event, raw) => {
     const value = trustHostKeySchema.parse(raw);
+    const standbyBefore = eligibleStandbySignature();
     servers.trustHostKey(value.id, value.fingerprint);
+    if (eligibleStandbySignature() !== standbyBefore && store.getSettings().serverSideCoverAuto) {
+      await deploy.syncCoverAutoAgent();
+    }
   });
   handle('servers:test', async (_event, raw) => {
     const { id } = serverIdSchema.parse(raw);
@@ -181,6 +221,7 @@ export function registerIpc(
       to: result.target,
       ok: null,
       reason: 'ручная замена cover target из приложения',
+      scope: 'main'
     });
     return result;
   });
@@ -189,8 +230,11 @@ export function registerIpc(
     return deploy.persistCoverPool(value.candidates ?? []);
   });
   handle('deploy:coverAutoInstall', async (_event, raw) => {
-    const value = z.object({ intervalSec: z.number().int().min(15).max(600) }).parse(raw);
-    return deploy.installCoverAutoAgent(value.intervalSec);
+    const value = z.object({
+      intervalSec: z.number().int().min(15).max(600),
+      autoFailoverAux: z.boolean().optional()
+    }).parse(raw);
+    return deploy.installCoverAutoAgent(value.intervalSec, undefined, undefined, value.autoFailoverAux);
   });
   handle('deploy:coverAutoUninstall', async () => deploy.uninstallCoverAutoAgent());
   handle('deploy:coverAutoStatus', async () => deploy.getCoverAutoStatus());
@@ -209,6 +253,7 @@ export function registerIpc(
         to: result.target,
         ok: null,
         reason: 'ручная тестовая замена из приложения',
+        scope: 'main'
       });
       if (e2e)
         await deploy.appendCoverAutoEvent({
@@ -218,6 +263,7 @@ export function registerIpc(
           to: result.target,
           ok: e2e.ok,
           reason: e2e.detail,
+          scope: 'main'
         });
       return { ...result, e2e };
     } finally {
@@ -229,6 +275,14 @@ export function registerIpc(
       .object({ newMainId: z.string().uuid(), runHardening: z.boolean().default(true) })
       .parse(raw);
     return deploy.replaceMainServer(value.newMainId, value.runHardening);
+  });
+  handle('deploy:precheckAux', async (_event, raw) => {
+    const value = z.object({ newAuxId: z.string().uuid() }).parse(raw);
+    return deploy.precheckAuxReplacement(value.newAuxId);
+  });
+  handle('deploy:replaceAux', async (_event, raw) => {
+    const value = z.object({ newAuxId: z.string().uuid() }).parse(raw);
+    return deploy.replaceAuxServer(value.newAuxId);
   });
   handle('deploy:coverAutoRollback', async () => {
     const paused = await deploy.pauseCoverAutoAgent();
@@ -245,6 +299,7 @@ export function registerIpc(
         to: result.target,
         ok: e2e ? e2e.ok : null,
         reason: e2e ? e2e.detail : 'ручной откат из приложения',
+        scope: 'main'
       });
       return { ...result, e2e };
     } finally {

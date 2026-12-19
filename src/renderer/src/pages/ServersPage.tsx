@@ -1,16 +1,16 @@
 import React from 'react';
-import { Avatar, Box, Button, Chip, Paper, Stack, Typography } from '@mui/material';
-import { AlertTriangle, ArrowLeftRight, Globe2, KeyRound, ListChecks, LockKeyhole, Plus, RotateCcw, Server, Trash2, Wifi } from 'lucide-react';
+import { Avatar, Box, Button, Paper, Stack, Typography } from '@mui/material';
+import { ArrowLeftRight, Globe2, KeyRound, ListChecks, Plus, RotateCcw, Server, Trash2, Wifi } from 'lucide-react';
 import type { ServerRecord } from '@shared/types';
 import { ActionButton, EmptyState, Notice, PageHeading, StatusChip } from '../ui';
 import { roleLabel, statusLabel } from '../format';
 
-export function ServersPage({ servers, canReplaceMain, onReplaceMain, onAdd, onTest, onPreflight, onRemove, onResetBreaker, onEditDomain, busy }: {
-  servers: ServerRecord[]; canReplaceMain: boolean; onReplaceMain: () => void; onAdd: () => void; onTest: (id: string) => void; onPreflight: (server: ServerRecord) => void; onRemove: (server: ServerRecord) => void; onResetBreaker: (id: string) => void; onEditDomain: (server: ServerRecord) => void; busy: boolean;
+export function ServersPage({ servers, canReplaceMain, onReplaceMain, canReplaceAux, onReplaceAux, onAdd, onTest, onPreflight, onRemove, onResetBreaker, onEditDomain, busy }: {
+  servers: ServerRecord[]; canReplaceMain: boolean; onReplaceMain: () => void; canReplaceAux: boolean; onReplaceAux: () => void; onAdd: () => void; onTest: (id: string) => void; onPreflight: (server: ServerRecord) => void; onRemove: (server: ServerRecord) => void; onResetBreaker: (id: string) => void; onEditDomain: (server: ServerRecord) => void; busy: boolean;
 }) {
   return <>
     <PageHeading eyebrow="Управление VPS" title="Серверы" description="SSH-реквизиты, роли, отпечатки host key и первичная диагностика."
-      actions={<><Button variant="outlined" onClick={onReplaceMain} disabled={!canReplaceMain || busy} startIcon={<ArrowLeftRight size={16} />} title={canReplaceMain ? 'Перевести каскад на другой MAIN' : 'Добавьте второй сервер с ролью MAIN и подтвердите его host key'}>Заменить MAIN</Button><Button variant="contained" onClick={onAdd} startIcon={<Plus size={16} />}>Добавить сервер</Button></>} />
+      actions={<><Button variant="outlined" onClick={onReplaceMain} disabled={!canReplaceMain || busy} startIcon={<ArrowLeftRight size={16} />} title={canReplaceMain ? 'Перевести каскад на другой MAIN' : 'Добавьте второй сервер с ролью MAIN и подтвердите его host key'}>Заменить MAIN</Button><Button variant="outlined" onClick={onReplaceAux} disabled={!canReplaceAux || busy} startIcon={<ArrowLeftRight size={16} />} title={canReplaceAux ? 'Перевести каскад на другой AUX или вернуть выведенный сервер' : 'Добавьте второй сервер с ролью AUX или «Резервный AUX» либо используйте выведенный сервер и подтвердите его host key'}>Заменить AUX</Button><Button variant="contained" onClick={onAdd} startIcon={<Plus size={16} />}>Добавить сервер</Button></>} />
     <Notice severity="info" sx={{ mb: 2 }}>Пароли шифруются средствами операционной системы. При недоступности safeStorage они остаются только в памяти до выхода из приложения.</Notice>
     {servers.length === 0
       ? <EmptyState icon={<Server size={26} />} title="Список серверов пуст" text="Добавьте MAIN и AUX. Первое подключение начнётся с получения SSH host key — пароль до подтверждения ключа не отправляется." action={<Button variant="contained" onClick={onAdd} startIcon={<Plus size={16} />}>Добавить первый сервер</Button>} />

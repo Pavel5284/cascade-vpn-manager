@@ -8,7 +8,7 @@ import {
   buildClientInbound,
   mergeMainAuxOutbound,
   verifyMainAuxOutbound
-} from '../../src/main/builders/mainCascade';
+} from '@main/builders/mainCascade';
 
 describe('MAIN Stage 2 builders', () => {
   const expectedAux = {
@@ -73,6 +73,26 @@ describe('MAIN Stage 2 builders', () => {
     const config = mergeMainAuxOutbound({}, buildAuxOutbound(expectedAux));
     expect(() => verifyMainAuxOutbound(config, expectedAux)).not.toThrow();
     expect(() => verifyMainAuxOutbound(config, { ...expectedAux, host: '203.0.113.99' })).toThrow(/не совпадают/);
+  });
+
+  it('switches only the AUX host while keeping the Reality credentials and rejecting the old host', () => {
+    const newAux = { ...expectedAux, host: '203.0.113.21' };
+    const current = mergeMainAuxOutbound({ outbounds: [{ tag: 'direct' }] }, buildAuxOutbound(expectedAux));
+    const switched = mergeMainAuxOutbound(current, buildAuxOutbound(newAux));
+    const aux = (switched.outbounds as Array<Record<string, unknown>>).find((item) => item.tag === 'aux')!;
+    const settings = aux.settings as Record<string, unknown>;
+    const stream = aux.streamSettings as Record<string, unknown>;
+    const reality = stream.realitySettings as Record<string, unknown>;
+
+    expect(settings.address).toBe(newAux.host);
+    expect(settings.id).toBe(expectedAux.uuid);
+    expect(stream.security).toBe('reality');
+    expect(reality.password).toBe(expectedAux.publicKey);
+    expect(reality.shortId).toBe(expectedAux.shortId);
+    expect(reality.serverName).toBe(expectedAux.sni);
+    expect(() => verifyMainAuxOutbound(switched, newAux)).not.toThrow();
+    expect(() => verifyMainAuxOutbound(switched, expectedAux)).toThrow(/не совпадают/);
+    expect(() => verifyMainAuxOutbound(current, newAux)).toThrow(/не совпадают/);
   });
 
   it('accepts clients when Xray exposes an empty users array and inherits the inbound-level flow', () => {

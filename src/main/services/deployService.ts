@@ -1,21 +1,24 @@
 import crypto, { randomBytes, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
+import { lookup } from 'node:dns/promises';
 import QRCode from 'qrcode';
-import type { AuxDeployState, MainDeployState, CascadeRecord, CascadeSettings, CoverAutoEvent, CoverAutoStatus, DeployInfo, DeployInspection, DeployProgress, DeployResult, ClientUsageEvent, ManagedClientDetails, ManagedClientPatch, ManagedClientStats, ManagedClientSummary, PanelAccess, Stage3DeployState, ServerRecord, SniProbeResult, SniTarget } from '@shared/types';
+import type { AuxDeployState, AuxPrecheckReport, MainDeployState, CascadeRecord, CoverAutoEvent, CoverAutoStatus, DeployInfo, DeployInspection, DeployProgress, DeployResult, ClientUsageEvent, ManagedClientDetails, ManagedClientPatch, ManagedClientStats, ManagedClientSummary, PanelAccess, Stage3DeployState, ServerRecord, SniProbeResult, SniTarget } from '@shared/types';
 import { resolveCoverTargetCandidates } from '@shared/types';
 import { Store } from './store';
 import { SecretStore } from './secretStore';
 import { SshService } from './sshService';
+import { SniScannerService } from './sniScanner';
 import { PanelApiClient, type PanelClientIpInfo, type PanelClientTraffic, type PanelInbound } from './panelApiClient';
-import { normalizeClientIp, normalizeClientIpSeenAt } from '../builders/clientIpLog';
+import { normalizeClientIp} from '../builders/clientIpLog';
 import { buildHardeningScript } from '../builders/hardening';
 import { buildAuxAllowNewMainScript, buildAuxFirewallVerificationScript, buildAuxRemoveStaleMainScript, buildMainClientFirewallApplyScript, buildMainClientFirewallRollbackScript, buildMainClientFirewallVerificationScript } from '../builders/ufw';
 import { buildAuxXrayConfig, buildAuxConfigApplyScript, replaceAuxInboundSni, serializeXrayConfig } from '../builders/xrayAux';
 import { assertMainTemplateReady, assertManagedInboundCompatible, assertManagedInboundIdentityCompatible, buildAuxOutbound, buildClientInbound, buildVisionCompatibleClientInboundUpdate, mergeMainAuxOutbound, mergeMainTemplate, replaceAuxOutboundSni, replaceManagedClientInboundSni, replaceManagedClientInboundTarget, resolveManagedClientBaselineFlow, restoreStage3DnsBaseline, verifyAssembledMainConfig, verifyManagedClientRuntimeFlow, verifyMainAuxOutbound } from '../builders/mainCascade';
 import { buildVlessShareLink } from '../builders/shareLink';
 import { buildSniProbeScript, parseSniProbeOutput } from '../builders/sniProbe';
-import { buildMainCascadeE2eScript, isIpv4Address } from '../builders/mainE2e';
-import { COVER_AUTO_AGENT_VERSION, buildCoverAutoAgentScript, buildCoverAutoConfig, buildCoverAutoE2eScript, buildCoverAutoEventScript, buildCoverAutoGenericProbeScript, buildCoverAutoInstallScript, buildCoverAutoStatusScript, buildCoverAutoUninstallScript, buildCoverPoolBody, buildCoverPoolSyncScript } from '../builders/coverAuto';
+import { buildAuxDirectE2eScript, buildMainCascadeE2eScript, isIpv4Address } from '../builders/mainE2e';
+import { assessVpsResources } from '../builders/resourceAssessment';
+import { COVER_AUTO_AGENT_VERSION, buildCoverAutoAgentScript, buildCoverAutoAuxAccessProbeScript, buildCoverAutoAuxCleanupScript, buildCoverAutoAuxE2eScript, buildCoverAutoAuxHelperScript, buildCoverAutoAuxKeyScript, buildCoverAutoAuxSetupScript, buildCoverAutoConfig, buildCoverAutoE2eScript, buildCoverAutoEventScript, buildCoverAutoGenericProbeScript, buildCoverAutoInstallScript, buildCoverAutoStatusScript, buildCoverAutoUninstallScript, buildCoverPoolBody, buildCoverPoolSyncScript, inferCoverAutoEventScope, type CoverAutoConfigInput, type CoverAutoStandby } from '../builders/coverAuto';
 import { sniHostnameSchema } from '@shared/schemas';
 
 const XRAY_VERSION = 'v26.11.9';
@@ -67,16 +70,35 @@ interface Stage3Backup {
   createdAt: number;
 }
 
+/** A replacement AUX may be a standby server or a previously retired server returned to AUX. */
+function canBeAuxReplacement(role: ServerRecord['role']): boolean {
+  return role === 'aux' || role === 'aux-standby' || role === 'retired';
+}
+
+export class MainOutboundSwitchError extends Error {
+  constructor(
+    message: string,
+    readonly rollbackConfirmed: boolean
+  ) {
+    super(message);
+    this.name = 'MainOutboundSwitchError';
+  }
+}
+
 export class DeployService {
   private readonly agentUpdating = new Set<string>();
   private readonly agentUpdateAttempt = new Map<string, number>();
+  private readonly coverAutoPause = new Map<string, { depth: number; servicePresent: boolean }>();
+  private readonly auxReplaceInFlight = new Set<string>();
+  private readonly coverPoolRescanInFlight = new Set<string>();
   private ipLogSyncInFlight = false;
 
   constructor(
     private readonly store: Store,
     private readonly ssh: SshService,
     private readonly secrets: SecretStore,
-    private readonly onProgress: (progress: DeployProgress) => void = () => undefined
+    private readonly onProgress: (progress: DeployProgress) => void = () => undefined,
+    private readonly sniScanner?: SniScannerService
   ) {}
 
   async harden(serverIds: string[], allowMainVpnPort = false): Promise<{ ok: boolean; results: Array<{ serverId: string; ok: boolean; message: string }> }> {
@@ -133,8 +155,8 @@ export class DeployService {
   async probeSni(serverId: string, rawSni: string): Promise<SniProbeResult> {
     const sni = sniHostnameSchema.parse(rawSni).toLowerCase();
     const server = this.requireServer(serverId);
-    if (server.role !== 'main' && server.role !== 'aux') {
-      throw new Error('SNI можно проверять только с активного сервера MAIN или AUX.');
+    if (server.role !== 'main' && server.role !== 'aux' && server.role !== 'aux-standby') {
+      throw new Error('SNI можно проверять только с сервера MAIN, AUX или резервного AUX.');
     }
     if (!server.hostKeyFingerprint) throw new Error(`Сначала подтвердите SSH host key сервера ${server.label}.`);
     const { stdout, stderr } = await this.ssh.execScript(server.id, buildSniProbeScript(sni), 45000);
@@ -149,7 +171,7 @@ export class DeployService {
   /** Validate a list of SNI candidates from one server; used by the setup wizard. */
   async probeSniBatch(serverId: string, domains: string[], onProgress?: (done: number, total: number, domain: string, ok: boolean) => void): Promise<SniProbeResult[]> {
     const server = this.requireServer(serverId);
-    if (server.role !== 'main' && server.role !== 'aux') throw new Error('Проверка SNI доступна только для MAIN или AUX.');
+    if (server.role !== 'main' && server.role !== 'aux' && server.role !== 'aux-standby') throw new Error('Проверка SNI доступна только для MAIN, AUX или резервного AUX.');
     const total = domains.length;
     const results: SniProbeResult[] = [];
     for (let index = 0; index < domains.length; index += 1) {
@@ -203,7 +225,7 @@ export class DeployService {
           const report = await this.ssh.preflight(aux.id);
           this.assertPreflight(aux, report);
           const mainPeerIp = await this.resolvePeerIp(main, aux);
-          if (!isIP(mainPeerIp)) throw new Error('Не удалось подтвердить публичный IP MAIN для проверки firewall AUX.');
+          if (!isIP(mainPeerIp)) throwError('Не удалось подтвердить публичный IP MAIN для проверки firewall AUX.');
           await this.verifyAux(aux, cascade.settings.auxPort);
           await this.verifyAuxFirewall(aux, mainPeerIp, cascade.settings.auxPort);
           const ready: AuxDeployState = {
@@ -219,7 +241,7 @@ export class DeployService {
           this.emit('aux-complete', 'success', ready.message);
           return ready;
         } catch (resumeError) {
-          throw new Error(`Не удалось подтвердить уже применённую конфигурацию AUX в режиме проверки без изменений сервера. Полный Stage 1 автоматически не запускался. Причина: ${safeError(resumeError)}`);
+          throwError(`Не удалось подтвердить уже применённую конфигурацию AUX в режиме проверки без изменений сервера. Полный Stage 1 автоматически не запускался. Причина: ${safeError(resumeError)}`);
         }
       }
 
@@ -227,17 +249,17 @@ export class DeployService {
       this.assertPreflight(aux, report);
       const lowMemoryAux = (report.memoryMb ?? 0) < 900;
       if (lowMemoryAux && (report.swapMb ?? 0) < 512) {
-        throw new Error('Low-Memory AUX требует минимум 512 MiB активного SWAP. Hardening и установка остановлены до изменений.');
+        throwError('Low-Memory AUX требует минимум 512 MiB активного SWAP. Hardening и установка остановлены до изменений.');
       }
       await this.assertPortAvailable(aux.id, report, cascade.settings.auxPort, 'порт Xray AUX', ['xray']);
 
       // Resolve MAIN from AUX's point of view so UFW allows the actual source address.
       const mainPeerIp = await this.resolvePeerIp(main, aux);
-      if (!isIP(mainPeerIp)) throw new Error('Не удалось получить достоверный IP MAIN. Порт AUX останется закрытым.');
+      if (!isIP(mainPeerIp)) throwError('Не удалось получить достоверный IP MAIN. Порт AUX останется закрытым.');
 
       this.emit('aux-sni', 'running', `Проверяю SNI ${cascade.settings.auxSni} с AUX: DNS, TLS 1.3, h2 и сертификат. Сервер пока не изменяется.`);
       const sniProbe = await this.probeSni(aux.id, cascade.settings.auxSni);
-      if (!sniProbe.ok) throw new Error(sniProbe.message);
+      if (!sniProbe.ok) throwError(sniProbe.message);
       this.emit('aux-sni', 'success', sniProbe.message);
 
       this.emit('aux-hardening', 'running', 'Применяю харденинг только на AUX: парольный SSH сохраняется, VPN-порт разрешается только с IP MAIN.');
@@ -246,7 +268,7 @@ export class DeployService {
         buildHardeningScript(mainPeerIp, 'aux', cascade.settings.auxPort, true, lowMemoryAux),
         900000
       );
-      if (!hardeningOutput.includes('CASCADE_HARDENING_OK')) throw new Error('Скрипт харденинга AUX не подтвердил завершение.');
+      if (!hardeningOutput.includes('CASCADE_HARDENING_OK')) throwError('Скрипт харденинга AUX не подтвердил завершение.');
       await this.rebootIfRequired(aux);
 
       this.emit('aux-install', 'running', `Устанавливаю официальный Xray ${XRAY_VERSION} на AUX.`);
@@ -268,8 +290,7 @@ export class DeployService {
       return ready;
     } catch (error) {
       const message = safeError(error);
-      const failed: AuxDeployState = { ...state, status: 'incomplete', finishedAt: Date.now(), message };
-      snapshot.auxStage = failed;
+      snapshot.auxStage = { ...state, status: 'incomplete', finishedAt: Date.now(), message };
       await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`).catch(() => undefined);
       this.store.updateServerStatus(aux.id, 'degraded', message);
       this.store.addEvent('error', 'Этап AUX не завершён', message);
@@ -302,7 +323,7 @@ export class DeployService {
       try {
         const parsed = JSON.parse(rawSnapshot) as DeploymentSecrets;
         if (parsed.schema !== 1 || parsed.cascadeId !== cascade.id || parsed.mainServerId !== main.id || parsed.auxServerId !== aux.id) {
-          throw new Error('Сохранённый снапшот развёртывания не соответствует текущей паре MAIN/AUX.');
+          throwError('Сохранённый снапшот развёртывания не соответствует текущей паре MAIN/AUX.');
         }
         snapshot = parsed;
       } catch (error) {
@@ -388,7 +409,16 @@ export class DeployService {
       await this.appendCoverAutoEvent({
         ts: Date.now(), action: 'switch',
         from: cascade.settings.clientSni, to: sni, ok: null,
-        reason: 'ручное изменение SNI клиента из мастера'
+        reason: 'ручное изменение SNI клиента из мастера',
+        scope: 'main'
+      });
+    }
+    if (target === 'aux') {
+      await this.appendCoverAutoEvent({
+        ts: Date.now(), action: 'switch',
+        from: cascade.settings.auxSni, to: sni, ok: null,
+        reason: 'ручное изменение SNI AUX из мастера',
+        scope: 'aux'
       });
     }
     await this.saveCoverPoolOnMain();
@@ -473,31 +503,44 @@ export class DeployService {
 
     if (previousStage?.status === 'incomplete' && previousStage.rollbackConfirmed === false) {
       // Older builds could report an unconfirmed rollback when trying to
-      // restore a flow that a RAW inbound cannot hold. Re-check the real Stage 2
-      // baseline read-only: if MAIN is still isolated and the managed inbound is
-      // disabled, a retry is safe and the stale block must not be permanent.
+      // restore a flow that a RAW inbound cannot hold, or when the server-side
+      // cover-target agent changed the actual Reality target during Stage 3.
+      // Re-check the real baseline read-only: a previously ready cascade must
+      // show its active client listener/listener state, while a never-ready
+      // cascade must still match the isolated Stage 2 baseline.
+      const wasReadyBeforeFailure = snapshot.deployInfo?.status === 'ready';
+      const baselineLabel = wasReadyBeforeFailure ? 'рабочее состояние ранее готового каскада' : 'базовое состояние Stage 2';
       try {
-        await this.verifyStage2Baseline(main, cascade.settings.clientPort, cascade.settings.clientSni, mainStage.panelPort, expectedAux, snapshot);
+        if (wasReadyBeforeFailure) {
+          await this.verifyReadyBaseline(main, cascade.settings.clientPort, cascade.settings.clientSni, mainStage.panelPort, expectedAux, snapshot);
+        } else {
+          await this.verifyStage2Baseline(main, cascade.settings.clientPort, cascade.settings.clientSni, mainStage.panelPort, expectedAux, snapshot);
+        }
       } catch (error) {
-        throw new Error(`Предыдущий Stage 3 завершился без подтверждённого отката, и повторная read-only проверка не подтвердила базовое состояние Stage 2. MAIN не изменялся. Причина: ${safeError(error)}`);
+        throw new Error(`Предыдущий Stage 3 завершился без подтверждённого отката, и повторная read-only проверка не подтвердила ${baselineLabel}. MAIN не изменялся. Причина: ${safeError(error)}`);
       }
       const recovered: Stage3DeployState = {
         ...previousStage, rollbackConfirmed: true,
-        message: `${previousStage.message} Повторная read-only проверка подтвердила базовое состояние Stage 2; повторный запуск Stage 3 разрешён.`
+        message: `${previousStage.message} Повторная read-only проверка подтвердила ${baselineLabel}; повторный запуск Stage 3 разрешён.`
       };
       snapshot.stage3 = recovered;
       await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`).catch(() => undefined);
       this.store.addEvent('warning', 'Stage 3: состояние MAIN проверено', recovered.message);
-      this.emit('stage3-preflight', 'running', 'Подтверждено базовое состояние Stage 2. Повторно выполняю Stage 3 без переустановки этапов 1 и 2.');
+      this.emit('stage3-preflight', 'running', 'Подтверждено исходное состояние MAIN. Повторно выполняю Stage 3 без переустановки этапов 1 и 2.');
     }
 
     if (previousStage?.status === 'ready' && previousStage.settingsHash === settingsHash) {
       this.emit('stage3-verify', 'running', 'Stage 3 уже применён. Выполняю read-only проверку маршрутизации, firewall и реального Reality-подключения через AUX.');
       try {
         const mainIp = await this.resolvePeerIp(main, aux);
-        await this.verifyStage3Current(main, aux, cascade.settings, snapshot, expectedAux, mainIp);
-        this.emit('stage3-complete', 'success', previousStage.message);
-        return previousStage;
+        await this.verifyStage3Current(main, aux, cascade.settings, snapshot, mainIp);
+        const verifiedStage = previousStage.auxHost === aux.host ? previousStage : { ...previousStage, auxHost: aux.host };
+        if (verifiedStage !== previousStage) {
+          snapshot.stage3 = verifiedStage;
+          await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`);
+        }
+        this.emit('stage3-complete', 'success', verifiedStage.message);
+        return verifiedStage;
       } catch (error) {
         const failed: Stage3DeployState = {
           ...previousStage, status: 'incomplete', finishedAt: Date.now(), rollbackConfirmed: true,
@@ -518,19 +561,30 @@ export class DeployService {
       settingsHash, startedAt, message: 'Применяю финальную конфигурацию каскада.'
     };
     const previousDeployInfo = snapshot.deployInfo;
-    snapshot.stage3 = state;
-    await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`);
-    this.store.updateCascadeStatus(cascade.id, 'deploying');
+    try {
+      await this.acquireCoverAutoPause(main.id);
+    } catch (error) {
+      throw new Error(`Stage 3 остановлен до изменений: ${safeError(error)}`);
+    }
+    try {
+      snapshot.stage3 = state;
+      await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`);
+      this.store.updateCascadeStatus(cascade.id, 'deploying');
+    } catch (error) {
+      await this.releaseCoverAutoPause(main.id);
+      throw error;
+    }
 
     let stage3Backup: Stage3Backup | undefined;
     let templateApplyAttempted = false;
     let inboundUpdateAttempted = false;
     let inboundProfileUpdateAttempted = false;
     let clientFlowUpdateAttempted = false;
-    let firewallApplyAttempted = false;
+    const firewallState = { attempted: false };
     const wasPreviouslyReady = previousStage?.status === 'ready' ||
       (previousStage?.status === 'incomplete' && snapshot.deployInfo?.status === 'ready');
     let mainIpAsSeenByAux = '';
+    let actualClientTargetHost = '';
 
     try {
       this.emit('stage3-preflight', 'running', 'Проверяю оба VPS, готовность Xray/AUX, loopback-панель MAIN и исходные ограничения Stage 2.');
@@ -538,7 +592,7 @@ export class DeployService {
       this.assertPreflight(main, mainReport);
       this.assertPreflight(aux, auxReport);
       mainIpAsSeenByAux = await this.resolvePeerIp(main, aux);
-      if (!isIP(mainIpAsSeenByAux)) throw new Error('Не удалось достоверно определить публичный IP MAIN для проверки AUX firewall.');
+      if (!isIP(mainIpAsSeenByAux)) throwError('Не удалось достоверно определить публичный IP MAIN для проверки AUX firewall.');
       await this.verifyAux(aux, cascade.settings.auxPort);
       await this.verifyAuxFirewall(aux, mainIpAsSeenByAux, cascade.settings.auxPort);
       await this.verifyMainToAux(main, aux, cascade.settings.auxPort, cascade.settings.auxSni);
@@ -567,19 +621,26 @@ export class DeployService {
           throw new Error('Не найден управляемый клиентский inbound MAIN с корректным ID.');
         }
         if (typeof inbound.enable !== 'boolean') throw new Error('3x-ui не вернула состояние enable клиентского inbound MAIN.');
-        if (!wasPreviouslyReady && inbound.enable !== false) {
+        if (!wasPreviouslyReady && inbound.enable) {
           throw new Error('Клиентский inbound MAIN неожиданно включён до Stage 3. Автоматическое изменение остановлено.');
         }
-        if (wasPreviouslyReady && inbound.enable !== true) {
+        if (wasPreviouslyReady && !inbound.enable) {
           throw new Error('Stage 3 ранее был готов, но управляемый inbound неожиданно выключен. Проверьте MAIN вручную.');
         }
         const managedInbound = inbound as Record<string, unknown>;
         const managedInboundId = Number(inbound.id);
+        // The cover target may legitimately differ from the client SNI and
+        // may have been changed by the server-side agent. Validate and use the
+        // target actually stored in the managed inbound instead of a possibly
+        // stale cascade.settings.clientCoverTarget value.
+        const managedTargetHost = readValidatedManagedInboundTarget(inbound);
+        actualClientTargetHost = managedTargetHost;
         // Stage 2 builds new inbounds as TCP, but 0.1.23/0.1.24 created RAW.
         // Allow only this known legacy transport here; Stage 3 upgrades it below.
         assertManagedInboundIdentityCompatible(managedInbound, {
           port: cascade.settings.clientPort, uuid: snapshot.clientUuid, privateKey: snapshot.clientPrivateKey,
-          shortId: snapshot.clientShortId, sni: cascade.settings.clientSni, enabled: inbound.enable
+          shortId: snapshot.clientShortId, sni: cascade.settings.clientSni,
+          targetHost: managedTargetHost, enabled: inbound.enable
         });
 
         const managedClientEmail = 'cascade-first';
@@ -632,7 +693,8 @@ export class DeployService {
         if (!migratedInbound) throw new Error('Управляемый inbound не найден после миграции VLESS Vision.');
         assertManagedInboundCompatible(migratedInbound as Record<string, unknown>, {
           port: cascade.settings.clientPort, uuid: snapshot.clientUuid, privateKey: snapshot.clientPrivateKey,
-          shortId: snapshot.clientShortId, sni: cascade.settings.clientSni, enabled: migratedInbound.enable,
+          shortId: snapshot.clientShortId, sni: cascade.settings.clientSni,
+          targetHost: managedTargetHost, enabled: migratedInbound.enable,
           network: 'tcp'
         });
         const migratedClient = await api.getClientByEmail(managedClientEmail);
@@ -665,7 +727,7 @@ export class DeployService {
         verifyMainAuxOutbound(routedTemplate, expectedAux);
         await this.assertMainXrayConfigValid(main);
 
-        if (inbound.enable !== true) {
+        if (!inbound.enable) {
           inboundUpdateAttempted = true;
           await api.setInboundEnabled(Number(inbound.id), true);
           await api.restartXray();
@@ -680,15 +742,15 @@ export class DeployService {
 
       if (!wasPreviouslyReady) {
         this.emit('stage3-firewall', 'running', `Открываю только TCP ${cascade.settings.clientPort} на MAIN. Порт панели остаётся loopback-only.`);
-        firewallApplyAttempted = true;
+        firewallState.attempted = true;
         const firewallResult = await this.ssh.execScript(main.id, buildMainClientFirewallApplyScript(cascade.settings.clientPort), 20000, { allowNonZeroExit: true });
         if (firewallResult.code !== 0 || !firewallResult.stdout.includes('CASCADE_MAIN_CLIENT_FIREWALL_OK=1')) {
-          throw new Error(formatAuxScriptFailure('Не удалось безопасно открыть клиентский TCP-порт MAIN.', firewallResult));
+          throwError(formatAuxScriptFailure('Не удалось безопасно открыть клиентский TCP-порт MAIN.', firewallResult));
         }
       }
 
       this.emit('stage3-e2e', 'running', 'Проверяю реальное подключение: временный Xray-клиент на MAIN подключается к loopback inbound MAIN по Reality, а запрос проходит через outbound AUX.');
-      const runtime = await this.verifyStage3Current(main, aux, cascade.settings, snapshot, expectedAux, mainIpAsSeenByAux);
+      const runtime = await this.verifyStage3Current(main, aux, cascade.settings, snapshot, mainIpAsSeenByAux);
       const clientLink = buildVlessShareLink({
         uuid: snapshot.clientUuid, host: clientHost(main), port: cascade.settings.clientPort,
         publicKey: snapshot.clientPublicKey, shortId: snapshot.clientShortId,
@@ -704,8 +766,17 @@ export class DeployService {
         deployedAt: Date.now(),
         note: `Stage 3 подтверждён: клиентский Reality inbound MAIN включён; TCP ${cascade.settings.clientPort} открыт; routing и DNS сохранены через 3x-ui; тестовый клиент прошёл MAIN → AUX, внешний IPv4 совпал с AUX (${runtime.auxEgressIp}). Российские правила проверены по активному Xray-конфигу; отдельный тест выхода на российском IP-endpoint не выполнялся.`
       };
+      let readySettingsHash = settingsHash;
+      const currentCoverTarget = (cascade.settings.clientCoverTarget ?? cascade.settings.clientSni).trim().toLowerCase();
+      const syncedTarget = actualClientTargetHost.trim().toLowerCase();
+      if (syncedTarget && syncedTarget !== currentCoverTarget) {
+        const syncedSettings = { ...cascade.settings, clientCoverTarget: syncedTarget };
+        this.store.saveCascade(main.id, aux.id, syncedSettings);
+        readySettingsHash = crypto.createHash('sha256').update(JSON.stringify(syncedSettings)).digest('hex');
+        this.store.addEvent('info', 'Cover target MAIN синхронизирован', `Фактический Reality target inbound MAIN (${syncedTarget}) синхронизирован с настройками каскада; клиентские ключи, UUID, shortId и SNI не изменены.`);
+      }
       const ready: Stage3DeployState = {
-        ...state, status: 'ready', finishedAt: Date.now(), rollbackConfirmed: true,
+        ...state, status: 'ready', finishedAt: Date.now(), rollbackConfirmed: true, settingsHash: readySettingsHash,
         message: `Stage 3 завершён. Клиентский порт ${cascade.settings.clientPort}/tcp открыт; клиентский Reality inbound включён; MAIN → AUX E2E пройден (внешний IP ${runtime.clientChainIp}).`
       };
       snapshot.stage3 = ready;
@@ -723,11 +794,11 @@ export class DeployService {
       const originalMessage = safeError(error);
       const rollbackErrors: string[] = [];
 
-      if (firewallApplyAttempted && !wasPreviouslyReady) {
+      if (firewallState.attempted && !wasPreviouslyReady) {
         try {
           const result = await this.ssh.execScript(main.id, buildMainClientFirewallRollbackScript(cascade.settings.clientPort), 20000, { allowNonZeroExit: true });
           if (result.code !== 0 || !result.stdout.includes('CASCADE_MAIN_CLIENT_FIREWALL_ROLLED_BACK=1')) {
-            throw new Error(formatAuxScriptFailure('Откат клиентского firewall MAIN не подтверждён.', result));
+            throwError(formatAuxScriptFailure('Откат клиентского firewall MAIN не подтверждён.', result));
           }
         } catch (rollbackError) { rollbackErrors.push(`firewall: ${safeError(rollbackError)}`); }
       }
@@ -760,11 +831,12 @@ export class DeployService {
             if (restoredInbound.enable !== stage3Backup!.inbound.enable) throw new Error('Состояние enable inbound не совпало с резервной копией.');
             const backupNetwork = recordValue(stage3Backup!.inbound.streamSettings).network;
             if (backupNetwork !== 'tcp' && backupNetwork !== 'raw') throw new Error('В резервной копии не удалось определить исходный transport inbound.');
+            const backupTargetHost = readValidatedManagedInboundTarget(stage3Backup!.inbound);
             assertManagedInboundIdentityCompatible(restoredInbound as Record<string, unknown>, {
               port: stage3Backup!.settings.clientPort, uuid: snapshot.clientUuid,
               privateKey: snapshot.clientPrivateKey, shortId: snapshot.clientShortId,
               sni: stage3Backup!.settings.clientSni,
-              targetHost: stage3Backup!.settings.clientCoverTarget ?? stage3Backup!.settings.clientSni,
+              targetHost: backupTargetHost,
               enabled: stage3Backup!.inbound.enable === true,
               network: backupNetwork
             });
@@ -785,11 +857,21 @@ export class DeployService {
 
       if (rollbackErrors.length === 0 && stage3Backup) {
         try {
-          if (wasPreviouslyReady) {
-            await this.verifyStage3Current(main, aux, stage3Backup.settings, snapshot, {
-              host: aux.host, port: stage3Backup.settings.auxPort, uuid: snapshot.auxUuid,
-              publicKey: snapshot.auxPublicKey, shortId: snapshot.auxShortId, sni: stage3Backup.settings.auxSni
-            }, await this.resolvePeerIp(main, aux));
+          const restoredAux = {
+            host: aux.host, port: stage3Backup.settings.auxPort, uuid: snapshot.auxUuid,
+            publicKey: snapshot.auxPublicKey, shortId: snapshot.auxShortId, sni: stage3Backup.settings.auxSni
+          };
+          const backupNetwork = recordValue(stage3Backup.inbound.streamSettings).network;
+          if (wasPreviouslyReady && backupNetwork === 'tcp' && stage3Backup.previousClientFlow === 'xtls-rprx-vision') {
+            await this.verifyStage3Current(main, aux, stage3Backup.settings, snapshot, await this.resolvePeerIp(main, aux));
+          } else if (wasPreviouslyReady) {
+            // Legacy ready cascades could keep a RAW/no-flow inbound. Restoring
+            // their backup is valid, but verifyStage3Current requires TCP+Vision;
+            // confirm the restored working baseline read-only instead.
+            await this.verifyReadyBaseline(
+              main, stage3Backup.settings.clientPort, stage3Backup.settings.clientSni,
+              mainStage.panelPort, restoredAux, snapshot
+            );
           } else {
             await this.verifyMainStageIsolation(main, cascade.settings.clientPort, mainStage.panelPort, snapshot.panelPublic !== undefined);
             await this.verifyMainPanelPrivate(main, mainStage.panelPort, 0, snapshot.panelPublic !== undefined);
@@ -826,6 +908,8 @@ export class DeployService {
       this.store.addEvent(rollbackConfirmed ? 'warning' : 'error', 'Этап 3 не завершён', failureMessage);
       this.emit('stage3-failed', rollbackConfirmed ? 'warning' : 'error', failureMessage);
       throw new Error(failureMessage);
+    } finally {
+      await this.releaseCoverAutoPause(main.id);
     }
   }
 
@@ -911,6 +995,585 @@ export class DeployService {
     }
   }
 
+  /**
+   * Read-only preflight of a candidate replacement AUX. It does not change
+   * servers, the cascade or the secure snapshot. It checks accessibility,
+   * preflight resources, SWAP, port availability, existing Xray version (no
+   * downgrade), SNI, external IPv4, mutual peer IPs and MAIN → AUX network
+   * reachability. When the candidate already listens with Xray on the AUX port,
+   * TLS and a real Reality data-path check are executed as well; otherwise the
+   * report warns that data flow is verified automatically after Stage 1 and
+   * before MAIN is switched.
+   */
+  async precheckAuxReplacement(newAuxId: string): Promise<AuxPrecheckReport> {
+    const cascade = this.store.getCascade();
+    if (!cascade) throw new Error('Сначала сохраните конфигурацию каскада.');
+    const main = this.requireServer(cascade.mainServerId);
+    const oldAux = this.requireServer(cascade.auxServerId);
+    const newAux = this.requireServer(newAuxId);
+    if (main.role !== 'main') throw new Error('В каскаде не найден активный MAIN.');
+    if (oldAux.role !== 'aux') throw new Error('Текущий AUX каскада не имеет роль AUX.');
+    if (newAux.id === oldAux.id) throw new Error('Выбранный сервер уже является текущим AUX.');
+    if (!canBeAuxReplacement(newAux.role)) {
+      throw new Error('Заменяющий сервер должен иметь роль AUX, «Резервный AUX» или «Выведен».');
+    }
+
+    const settings = cascade.settings;
+    const checks: AuxPrecheckReport['checks'] = [];
+    const addCheck = (key: string, label: string, ok: boolean | 'warning', value: string, detail?: string): void => {
+      checks.push(detail ? { key, label, ok, value, detail } : { key, label, ok, value });
+    };
+    const buildReport = (dataPathChecked: boolean, egressIp?: string): AuxPrecheckReport => {
+      const failed = checks.filter((check) => check.ok === false);
+      const ok = failed.length === 0;
+      const message = !ok
+        ? `Новый AUX не прошёл проверку: ${failed.map((check) => `${check.label}: ${check.value}`).join('; ')}`
+        : dataPathChecked
+          ? 'Новый AUX доступен, готов и данные через него идут.'
+          : 'Новый AUX доступен и готов к Stage 1; реальный проход данных будет проверен автоматически после Stage 1 и до переключения MAIN.';
+      return {
+        serverId: newAux.id,
+        serverLabel: newAux.label,
+        host: newAux.host,
+        ok,
+        checkedAt: Date.now(),
+        checks,
+        dataPathChecked,
+        ...(egressIp ? { egressIp } : {}),
+        message
+      };
+    };
+
+    const accessProblems: string[] = [];
+    if (!main.hostKeyFingerprint) accessProblems.push('SSH host key MAIN не подтверждён');
+    if (!newAux.hostKeyFingerprint) accessProblems.push('SSH host key нового AUX не подтверждён');
+    if (!(await this.secrets.isPersistentEncryptionAvailable())) {
+      accessProblems.push('защищённое постоянное хранилище недоступно');
+    }
+    addCheck(
+      'access',
+      'SSH host key и защищённое хранилище',
+      accessProblems.length === 0,
+      accessProblems.length === 0 ? 'подтверждены' : 'есть проблемы',
+      accessProblems.length === 0 ? undefined : accessProblems.join('; ')
+    );
+    if (accessProblems.length) return buildReport(false);
+
+    let snapshot: DeploymentSecrets | undefined;
+    const snapshotProblems: string[] = [];
+    const ref = `${DEPLOY_SECRET_PREFIX}${cascade.id}`;
+    try {
+      const raw = await this.secrets.get(ref);
+      if (!raw) snapshotProblems.push('защищённый снапшот каскада не найден');
+      else {
+        let parsed: DeploymentSecrets | undefined;
+        try { parsed = JSON.parse(raw) as DeploymentSecrets; }
+        catch { snapshotProblems.push('снапшот повреждён'); }
+        if (parsed) {
+          if (parsed.schema !== 1 || parsed.cascadeId !== cascade.id || parsed.mainServerId !== main.id || parsed.auxServerId !== oldAux.id) {
+            snapshotProblems.push('снапшот не соответствует текущему составу каскада');
+          } else if (!parsed.mainStage || parsed.mainStage.status !== 'ready') {
+            snapshotProblems.push('Stage 2 MAIN не завершён');
+          } else if (!parsed.panelUsername || !parsed.panelPassword || !parsed.panelWebBasePath) {
+            snapshotProblems.push('в снапшоте отсутствуют учётные данные панели MAIN');
+          } else {
+            snapshot = parsed;
+          }
+        }
+      }
+    } catch (error) {
+      snapshotProblems.push(safeError(error));
+    }
+    addCheck(
+      'snapshot',
+      'Снапшот и готовность MAIN',
+      snapshotProblems.length === 0,
+      snapshotProblems.length === 0 ? 'Stage 2 MAIN завершён' : 'есть проблемы',
+      snapshotProblems.length === 0 ? 'Ключи Reality, UUID и shortId AUX будут взяты из защищённого снапшота.' : snapshotProblems.join('; ')
+    );
+
+    let preflightReport: Awaited<ReturnType<SshService['preflight']>>;
+    try {
+      preflightReport = await this.ssh.preflight(newAux.id);
+    } catch (error) {
+      addCheck('preflight', 'SSH и Preflight', false, 'недоступен', safeError(error));
+      return buildReport(false);
+    }
+
+    const osOk = preflightReport.osId === 'ubuntu' && preflightReport.osVersion === '24.04';
+    const archOk = ['amd64', 'arm64', 'x86_64', 'aarch64'].includes(preflightReport.arch ?? '');
+    const resourceAssessment = assessVpsResources({
+      cpuCount: preflightReport.cpuCount ?? 0,
+      memoryMiB: preflightReport.memoryMb ?? 0,
+      diskDeviceGb: preflightReport.diskDeviceGb ?? 0,
+      rootFilesystemGiB: preflightReport.diskFsTotalGib ?? 0,
+      role: 'aux',
+      swapMiB: preflightReport.swapMb ?? 0
+    });
+    const blockingChecks = preflightReport.checks.filter((check) => check.ok === false);
+    const lowMemoryRoleException = !preflightReport.ok && newAux.role !== 'aux' &&
+      blockingChecks.length === 1 && blockingChecks[0]?.key === 'resources' &&
+      resourceAssessment.ok && osOk && archOk;
+    if (osOk && archOk && (preflightReport.ok || lowMemoryRoleException)) {
+      addCheck(
+        'preflight',
+        'SSH и Preflight',
+        lowMemoryRoleException || resourceAssessment.warning ? 'warning' : true,
+        `Ubuntu 24.04 · ${preflightReport.arch} · ${preflightReport.cpuCount ?? 0} vCPU · ${preflightReport.memoryMb ?? 0} MiB RAM`,
+        lowMemoryRoleException
+          ? 'Сервер подходит для профиля Low-Memory AUX (от 512 MiB RAM при активном SWAP ≥ 512 MiB) после назначения роли AUX.'
+          : undefined
+      );
+    } else {
+      const failedDetails = blockingChecks.map((check) => `${check.label}: ${check.value}`).join('; ');
+      addCheck(
+        'preflight',
+        'SSH и Preflight',
+        false,
+        !osOk
+          ? `требуется Ubuntu 24.04 LTS (сейчас ${preflightReport.osName ?? preflightReport.osId} ${preflightReport.osVersion ?? ''})`
+          : !archOk
+            ? `неподдерживаемая архитектура ${preflightReport.arch ?? 'unknown'}`
+            : failedDetails || 'Preflight не пройден',
+        'Stage 1 остановится до изменений сервера.'
+      );
+      return buildReport(false);
+    }
+
+    addCheck(
+      'resources',
+      'Ресурсы для AUX',
+      resourceAssessment.ok ? (resourceAssessment.warning ? 'warning' : true) : false,
+      `${preflightReport.cpuCount ?? 0} vCPU · ${preflightReport.memoryMb ?? 0} MiB RAM · диск ${preflightReport.diskTotalGb ?? 0} GB · свободно ${preflightReport.diskFreeGb ?? 0} GiB`,
+      resourceAssessment.lowMemoryAuxAccepted
+        ? 'Профиль Low-Memory AUX: допускается при активном SWAP не менее 512 MiB.'
+        : undefined
+    );
+
+    const memoryMb = preflightReport.memoryMb ?? 0;
+    const swapMb = preflightReport.swapMb ?? 0;
+    if (memoryMb < 900 && swapMb < 512) {
+      addCheck('swap', 'SWAP', false, `${swapMb} MiB`, 'Low-Memory AUX (менее 900 MiB RAM) требует минимум 512 MiB активного SWAP. Stage 1 остановится до изменений.');
+    } else if (swapMb < 512) {
+      addCheck('swap', 'SWAP', 'warning', `${swapMb} MiB`, 'SWAP рекомендуется; при необходимости Stage 1 создаст его во время харденинга.');
+    } else {
+      addCheck('swap', 'SWAP', true, `${swapMb} MiB`);
+    }
+
+    let auxListening = Boolean(preflightReport.listeningPorts?.includes(String(settings.auxPort)));
+    let portBlocked = false;
+    try {
+      await this.assertPortAvailable(newAux.id, preflightReport, settings.auxPort, 'порт Xray AUX', ['xray']);
+      addCheck(
+        'port',
+        `Порт AUX ${settings.auxPort}/tcp`,
+        true,
+        auxListening ? 'слушается xray' : 'свободен'
+      );
+    } catch (error) {
+      portBlocked = true;
+      auxListening = false;
+      addCheck('port', `Порт AUX ${settings.auxPort}/tcp`, false, 'занят', safeError(error));
+    }
+
+    try {
+      const installedVersion = await this.readInstalledAuxXrayVersion(newAux);
+      if (!installedVersion) {
+        addCheck('xray-version', 'Версия Xray', true, 'не установлен', `Stage 1 установит закреплённую версию ${XRAY_VERSION}.`);
+      } else if (compareVersions(installedVersion, XRAY_VERSION) > 0) {
+        addCheck(
+          'xray-version',
+          'Версия Xray',
+          false,
+          installedVersion,
+          `Установлена более новая версия, чем закреплённая ${XRAY_VERSION}; автоматическое понижение запрещено.`
+        );
+      } else {
+        addCheck(
+          'xray-version',
+          'Версия Xray',
+          true,
+          installedVersion,
+          compareVersions(installedVersion, XRAY_VERSION) === 0
+            ? 'Соответствует закреплённой версии.'
+            : `При Stage 1 будет обновлена до ${XRAY_VERSION}.`
+        );
+      }
+    } catch (error) {
+      addCheck('xray-version', 'Версия Xray', false, 'не определена', safeError(error));
+    }
+
+    try {
+      const { stdout, stderr } = await this.ssh.execScript(newAux.id, buildSniProbeScript(settings.auxSni), 45000);
+      const probe = parseSniProbeOutput({
+        serverId: newAux.id,
+        serverLabel: `AUX · ${newAux.label}`,
+        sni: settings.auxSni,
+        output: `${stdout}\n${stderr}`
+      });
+      if (probe.ok) {
+        addCheck(
+          'aux-sni',
+          `SNI ${settings.auxSni}`,
+          true,
+          `TLS ${probe.tlsVersion} · ${probe.alpn}`,
+          probe.certificateSubject ?? undefined
+        );
+      } else {
+        addCheck('aux-sni', `SNI ${settings.auxSni}`, false, 'не пройден', probe.message);
+      }
+    } catch (error) {
+      addCheck('aux-sni', `SNI ${settings.auxSni}`, false, 'ошибка проверки', safeError(error));
+    }
+
+    let auxEgressIp: string | undefined;
+    try {
+      const result = await this.ssh.exec(newAux.id, 'curl -4 -fsS --max-time 20 https://api.ipify.org', 25000);
+      const ip = result.stdout.trim();
+      if (isIpv4Address(ip)) {
+        auxEgressIp = ip;
+        addCheck('public-ip', 'Внешний IPv4 AUX', true, ip);
+      } else {
+        addCheck(
+          'public-ip',
+          'Внешний IPv4 AUX',
+          false,
+          'не определён',
+          `сервис вернул некорректный IPv4: ${ip.slice(0, 120) || 'пусто'}`
+        );
+      }
+    } catch (error) {
+      addCheck('public-ip', 'Внешний IPv4 AUX', false, 'не определён', safeError(error));
+    }
+
+    try {
+      const [mainIpAsSeenByAux, auxIpAsSeenByMain] = await Promise.all([
+        this.resolvePeerIp(main, newAux),
+        this.resolvePeerIp(newAux, main)
+      ]);
+      if (isIP(mainIpAsSeenByAux) && isIP(auxIpAsSeenByMain)) {
+        addCheck(
+          'peer-ip',
+          'Взаимные IP MAIN ↔ AUX',
+          true,
+          `MAIN ${mainIpAsSeenByAux} · AUX ${auxIpAsSeenByMain}`
+        );
+      } else {
+        addCheck(
+          'peer-ip',
+          'Взаимные IP MAIN ↔ AUX',
+          false,
+          'не определены',
+          'Не удалось получить достоверные IP-адреса обоих узлов.'
+        );
+      }
+    } catch (error) {
+      addCheck('peer-ip', 'Взаимные IP MAIN ↔ AUX', false, 'не определены', safeError(error));
+    }
+
+    const probePort = auxListening ? settings.auxPort : newAux.sshPort;
+    try {
+      const network = await this.probeMainToAuxNetwork(main, newAux, probePort);
+      if (network.tcp) {
+        addCheck(
+          'main-to-aux-network',
+          `Сеть MAIN → AUX (${probePort}/tcp)`,
+          true,
+          'TCP доступен',
+          network.icmp ? 'ICMP также доступен.' : 'ICMP не ответил, но TCP-соединение установлено.'
+        );
+      } else if (network.icmp) {
+        addCheck(
+          'main-to-aux-network',
+          `Сеть MAIN → AUX (${probePort}/tcp)`,
+          'warning',
+          'ICMP доступен, TCP нет',
+          auxListening
+            ? 'С MAIN не удалось подключиться к порту AUX; проверка данных ниже покажет фактическую доступность.'
+            : 'Порт SSH с MAIN недоступен по TCP; после Stage 1 firewall AUX будет настроен заново, но проверьте сеть между VPS.'
+        );
+      } else {
+        addCheck(
+          'main-to-aux-network',
+          `Сеть MAIN → AUX (${probePort}/tcp)`,
+          false,
+          'недоступен',
+          'С MAIN не проходят ни TCP, ни ICMP к новому AUX. Данные к нему не пойдут.'
+        );
+      }
+    } catch (error) {
+      addCheck('main-to-aux-network', `Сеть MAIN → AUX (${probePort}/tcp)`, false, 'ошибка проверки', safeError(error));
+    }
+
+    let dataPathChecked = false;
+    if (auxListening) {
+      try {
+        await this.verifyMainToAux(main, newAux, settings.auxPort, settings.auxSni);
+        addCheck('aux-tls', `TLS MAIN → AUX (${settings.auxSni})`, true, 'TLS 1.3 + h2 подтверждены');
+      } catch (error) {
+        addCheck('aux-tls', `TLS MAIN → AUX (${settings.auxSni})`, false, 'не пройдена', safeError(error));
+      }
+      if (!snapshot) {
+        addCheck(
+          'aux-data-path',
+          'Реальный проход данных MAIN → AUX',
+          false,
+          'невозможна',
+          'Нет корректного защищённого снапшота с ключами AUX для проверки Reality-подключения.'
+        );
+      } else if (!auxEgressIp) {
+        addCheck(
+          'aux-data-path',
+          'Реальный проход данных MAIN → AUX',
+          false,
+          'невозможна',
+          'Не удалось определить внешний IPv4 нового AUX для сравнения.'
+        );
+      } else {
+        try {
+          await this.verifyAuxDirectDataPath(main, newAux, settings, snapshot, {
+            expectedEgressIp: auxEgressIp,
+            verifyTls: false
+          });
+          dataPathChecked = true;
+          addCheck(
+            'aux-data-path',
+            'Реальный проход данных MAIN → AUX',
+            true,
+            `данные идут · IP ${auxEgressIp}`,
+            'Временный Reality-клиент на MAIN подключился к новому AUX с ключами из снапшота и получил внешний IP нового AUX.'
+          );
+        } catch (error) {
+          addCheck('aux-data-path', 'Реальный проход данных MAIN → AUX', false, 'данные не идут', safeError(error));
+        }
+      }
+    } else if (portBlocked) {
+      addCheck(
+        'aux-data-path',
+        'Реальный проход данных MAIN → AUX',
+        'warning',
+        'не проверялась',
+        'Порт AUX занят другим процессом; реальный проход данных будет проверен после устранения конфликта и Stage 1.'
+      );
+    } else {
+      addCheck(
+        'aux-data-path',
+        'Реальный проход данных MAIN → AUX',
+        'warning',
+        'будет проверен после Stage 1',
+        'На новом AUX сейчас нет слушающего Xray на порту AUX. После Stage 1 приложение автоматически проверит реальный проход данных до переключения outbound MAIN и при ошибке оставит каскад на старом AUX.'
+      );
+    }
+
+    return buildReport(dataPathChecked, auxEgressIp);
+  }
+
+  /**
+   * Replace the active AUX with another trusted server. The MAIN client
+   * inbound, client Reality keys and client links are preserved. Existing AUX
+   * Reality credentials are reused, the new AUX is prepared through Stage 1,
+   * then real data flow MAIN → new AUX is verified before switching the
+   * transactional aux outbound on MAIN. Stage 3 verifies the full path.
+   */
+  async replaceAuxServer(newAuxId: string): Promise<{ aux: AuxDeployState; stage3: Stage3DeployState }> {
+    const cascade = this.store.getCascade();
+    if (!cascade) throw new Error('Сначала сохраните конфигурацию каскада.');
+    if (this.auxReplaceInFlight.has(cascade.id)) {
+      throw new Error('Замена AUX уже выполняется для этого каскада.');
+    }
+    if (cascade.status === 'deploying') {
+      throw new Error('Каскад уже выполняет развёртывание; замена AUX отложена до завершения текущей операции.');
+    }
+    this.auxReplaceInFlight.add(cascade.id);
+    try {
+      return await this.replaceAuxServerUnlocked(newAuxId);
+    } finally {
+      this.auxReplaceInFlight.delete(cascade.id);
+    }
+  }
+
+  private async replaceAuxServerUnlocked(newAuxId: string): Promise<{ aux: AuxDeployState; stage3: Stage3DeployState }> {
+    const cascade = this.store.getCascade();
+    if (!cascade) throw new Error('Сначала сохраните конфигурацию каскада.');
+    const main = this.requireServer(cascade.mainServerId);
+    const oldAux = this.requireServer(cascade.auxServerId);
+    const newAux = this.requireServer(newAuxId);
+    if (main.role !== 'main') throw new Error('В каскаде не найден активный MAIN.');
+    if (oldAux.role !== 'aux') throw new Error('Текущий AUX каскада не имеет роль AUX.');
+    if (newAux.id === oldAux.id) throw new Error('Выбранный сервер уже является текущим AUX.');
+    if (!canBeAuxReplacement(newAux.role)) {
+      throw new Error('Заменяющий сервер должен иметь роль AUX, «Резервный AUX» или «Выведен».');
+    }
+    if (!main.hostKeyFingerprint) throw new Error('SSH host key MAIN не подтверждён.');
+    if (!newAux.hostKeyFingerprint) throw new Error('Сначала подтвердите SSH host key нового AUX.');
+    if (!(await this.secrets.isPersistentEncryptionAvailable())) {
+      throw new Error('Защищённое постоянное хранилище недоступно; ключи нельзя безопасно перенести.');
+    }
+    const ref = `${DEPLOY_SECRET_PREFIX}${cascade.id}`;
+    const raw = await this.secrets.get(ref);
+    if (!raw) throw new Error('Защищённый снапшот каскада не найден. Замена AUX невозможна.');
+    let snapshot: DeploymentSecrets;
+    try { snapshot = JSON.parse(raw) as DeploymentSecrets; }
+    catch { throw new Error('Защищённый снапшот каскада повреждён.'); }
+    if (snapshot.schema !== 1 || snapshot.cascadeId !== cascade.id || snapshot.mainServerId !== main.id || snapshot.auxServerId !== oldAux.id) {
+      throw new Error('Снапшот не соответствует текущему составу каскада. Замена AUX остановлена.');
+    }
+    if (!snapshot.mainStage || snapshot.mainStage.status !== 'ready') {
+      throw new Error('Быстрая замена AUX доступна после завершённого Stage 2 MAIN: нужна панель 3x-ui для переключения outbound AUX.');
+    }
+    if (!snapshot.panelUsername || !snapshot.panelPassword || !snapshot.panelWebBasePath) {
+      throw new Error('В снапшоте отсутствуют учётные данные панели MAIN. Замена AUX остановлена.');
+    }
+
+    const settings = cascade.settings;
+    const previousCascadeStatus = cascade.status;
+    const previousSnapshot = structuredClone(snapshot);
+    const previousAuxState = { role: oldAux.role, status: oldAux.status, lastError: oldAux.lastError };
+    const newAuxOriginalRole = newAux.role;
+    const updateDeployInfoAux = (target: DeploymentSecrets): void => {
+      if (!target.deployInfo) return;
+      target.deployInfo = {
+        ...target.deployInfo,
+        auxHost: newAux.host,
+        auxPort: settings.auxPort
+      };
+    };
+
+    const restoreOldAuxSelection = async (newStatus: ServerRecord['status'], newError?: string): Promise<void> => {
+      await this.secrets.put(JSON.stringify(previousSnapshot), ref).catch(() => undefined);
+      this.store.saveCascade(main.id, oldAux.id, settings);
+      this.store.updateCascadeStatus(cascade.id, previousCascadeStatus);
+      this.store.setServerRole(oldAux.id, previousAuxState.role);
+      this.store.updateServerStatus(oldAux.id, previousAuxState.status, previousAuxState.lastError);
+      this.store.setServerRole(newAux.id, newAuxOriginalRole);
+      this.store.updateServerStatus(newAux.id, newStatus, newError);
+    };
+
+    this.store.addEvent('warning', 'Замена AUX', `Начинаю замену ${oldAux.host} → ${newAux.host}. Клиентские ключи и MAIN сохраняются.`);
+    this.emit('replace-aux-preflight', 'running', 'Проверяю и готовлю новый AUX через Stage 1.');
+
+    const migrated: DeploymentSecrets = {
+      ...snapshot,
+      auxServerId: newAux.id,
+      auxStage: undefined
+    };
+    await this.secrets.put(JSON.stringify(migrated), ref);
+    this.store.saveCascade(main.id, newAux.id, settings);
+    this.store.updateCascadeStatus(cascade.id, 'deploying');
+    this.store.setServerRole(oldAux.id, 'retired');
+    this.store.updateServerStatus(oldAux.id, 'retired');
+    this.store.setServerRole(newAux.id, 'aux');
+    this.store.updateServerStatus(newAux.id, 'provisioning');
+
+    let auxState: AuxDeployState;
+    try {
+      auxState = await this.deployAuxOnly();
+    } catch (error) {
+      await restoreOldAuxSelection('degraded', safeError(error));
+      this.store.addEvent('error', 'Замена AUX', `Новый AUX ${newAux.host} не подготовлен. Каскад оставлен на старом AUX (${oldAux.host}): ${safeError(error)}`);
+      throw new Error(`Замена AUX не завершена: новый AUX не подготовлен, каскад оставлен на старом AUX (${oldAux.host}). Причина: ${safeError(error)}`);
+    }
+
+    const preparedRaw = await this.secrets.get(ref);
+    if (!preparedRaw) {
+      await restoreOldAuxSelection('degraded', 'снапшот не найден после Stage 1');
+      throw new Error('Снапшот каскада пропал после подготовки нового AUX; каскад возвращён на старый AUX.');
+    }
+    let preparedSnapshot: DeploymentSecrets;
+    try { preparedSnapshot = JSON.parse(preparedRaw) as DeploymentSecrets; }
+    catch {
+      await restoreOldAuxSelection('degraded', 'снапшот повреждён после Stage 1');
+      throw new Error('Снапшот каскада повреждён после подготовки нового AUX; каскад возвращён на старый AUX.');
+    }
+    if (preparedSnapshot.schema !== 1 || preparedSnapshot.cascadeId !== cascade.id || preparedSnapshot.mainServerId !== main.id || preparedSnapshot.auxServerId !== newAux.id) {
+      await restoreOldAuxSelection('degraded', 'снапшот не совпал после Stage 1');
+      throw new Error('Снапшот каскада не совпал после подготовки нового AUX; каскад возвращён на старый AUX.');
+    }
+
+    try {
+      this.emit('replace-aux-data-path', 'running', `Проверяю реальный проход данных MAIN → новый AUX ${newAux.host} до переключения MAIN.`);
+      await this.verifyAuxDirectDataPath(main, newAux, settings, preparedSnapshot);
+    } catch (error) {
+      await restoreOldAuxSelection('degraded', safeError(error));
+      this.store.addEvent('error', 'Замена AUX', `Новый AUX ${newAux.host} не прошёл проверку данных до переключения MAIN. Каскад оставлен на старом AUX (${oldAux.host}): ${safeError(error)}`);
+      throw new Error(`Замена AUX не завершена: новый AUX не прошёл проверку данных MAIN → AUX, каскад оставлен на старом AUX (${oldAux.host}). Причина: ${safeError(error)}`);
+    }
+
+    let agentPaused = false;
+    try {
+      try {
+        this.emit('replace-aux-main', 'running', `Переключаю outbound aux на MAIN: ${oldAux.host} → ${newAux.host}.`);
+        await this.acquireCoverAutoPause(main.id);
+        agentPaused = true;
+        const panelPort = preparedSnapshot.mainStage?.panelPort ?? preparedSnapshot.deployInfo?.panelPort ?? settings.panelPort;
+        await this.applyMainAuxOutboundHost(main, oldAux, newAux, panelPort, preparedSnapshot, settings);
+      } catch (error) {
+        const rollbackConfirmed = !(error instanceof MainOutboundSwitchError) || error.rollbackConfirmed;
+        if (!rollbackConfirmed) {
+          updateDeployInfoAux(preparedSnapshot);
+          await this.secrets.put(JSON.stringify(preparedSnapshot), ref).catch(() => undefined);
+          this.store.updateCascadeStatus(cascade.id, 'incomplete');
+          this.store.updateServerStatus(newAux.id, 'degraded', safeError(error));
+          this.store.addEvent('error', 'Замена AUX', `Не удалось подтвердить откат outbound aux на MAIN: ${safeError(error)}. Новый AUX (${newAux.host}) оставлен в каскаде; проверьте MAIN вручную.`);
+          throw new Error(`Не удалось переключить MAIN на новый AUX и не подтверждён автоматический откат шаблона MAIN: ${safeError(error)}. Новый AUX оставлен в каскаде; проверьте MAIN вручную.`);
+        }
+        await restoreOldAuxSelection('degraded', safeError(error));
+        this.store.addEvent('error', 'Замена AUX', `MAIN не переключён на новый AUX ${newAux.host}. Каскад оставлен на старом AUX (${oldAux.host}): ${safeError(error)}`);
+        throw new Error(`Замена AUX не завершена: MAIN не переключён, каскад оставлен на старом AUX (${oldAux.host}). Причина: ${safeError(error)}`);
+      }
+
+      updateDeployInfoAux(preparedSnapshot);
+      await this.secrets.put(JSON.stringify(preparedSnapshot), ref);
+
+      let stage3: Stage3DeployState;
+      try {
+        this.emit('replace-aux-stage3', 'running', 'Проверяю MAIN → новый AUX и сквозное подключение.');
+        stage3 = await this.deployStage3();
+      } catch (error) {
+        const message = safeError(error);
+        this.store.updateCascadeStatus(cascade.id, 'incomplete');
+        this.store.updateServerStatus(newAux.id, 'degraded', message);
+        this.store.addEvent('error', 'Замена AUX', `AUX в каскаде заменён на ${newAux.host}, но Stage 3 не завершён: ${message}`);
+        throw new Error(`AUX заменён на ${newAux.host}, но Stage 3 не завершён: ${message}. Повторите Stage 3 после проверки нового AUX.`);
+      }
+      this.store.updateCascadeStatus(cascade.id, 'ready');
+
+      const poolRefreshed = await this.refreshCoverPoolAfterAuxChange(newAux.id).catch(() => false);
+      if (!poolRefreshed) await this.saveCoverPoolOnMain().catch(() => undefined);
+      if (this.store.getSettings().serverSideCoverAuto) {
+        try {
+          await this.installCoverAutoAgent(this.store.getSettings().monitorIntervalSec);
+        } catch (error) {
+          this.store.addEvent('warning', 'Замена AUX', `Каскад переведён на новый AUX, но серверный агент cover target не переустановлен: ${safeError(error)}`);
+        }
+      }
+      if (oldAux.hostKeyFingerprint) {
+        let cleanupError = '';
+        try {
+          const cleanup = await this.ssh.execScript(
+            oldAux.id,
+            buildCoverAutoAuxCleanupScript(cascade.id),
+            30000,
+            { allowNonZeroExit: true }
+          );
+          if (!cleanup.stdout.includes('CASCADE_AUX_AGENT_CLEANED=1')) {
+            cleanupError = safeError(cleanup.stderr || cleanup.stdout || 'нет ответа');
+          }
+        } catch (error) {
+          cleanupError = safeError(error);
+        }
+        if (cleanupError) {
+          this.store.addEvent('warning', 'Замена AUX', `Старый AUX выведен из каскада, но очистка helper агента на нём не подтверждена: ${cleanupError}`);
+        }
+      }
+      this.store.updateServerStatus(newAux.id, 'ready');
+      this.store.addEvent('success', 'Замена AUX', `Каскад переведён на новый AUX ${newAux.host}. Клиентские ключи, UUID, shortId и ссылки не изменены; старый AUX (${oldAux.host}) помечен retired.`);
+      return { aux: auxState, stage3 };
+    } finally {
+      if (agentPaused) await this.releaseCoverAutoPause(main.id);
+    }
+  }
+
   /** Stage 2: prepare MAIN without enabling the public client listener or final routing. */
   async deployMainOnly(): Promise<MainDeployState> {
     const cascade = this.store.getCascade();
@@ -964,14 +1627,14 @@ export class DeployService {
       this.assertPreflight(aux, auxReport);
       this.emit('main-client-sni', 'running', `Проверяю SNI ${settings.clientSni} с MAIN до установки панели и изменения конфигурации.`);
       const clientSniProbe = await this.probeSni(main.id, settings.clientSni);
-      if (!clientSniProbe.ok) throw new Error(clientSniProbe.message);
+      if (!clientSniProbe.ok) throwError(clientSniProbe.message);
       this.emit('main-client-sni', 'success', clientSniProbe.message);
       await this.verifyAux(aux, settings.auxPort);
 
       const mainIpAsSeenByAux = await this.resolvePeerIp(main, aux);
       const auxIpAsSeenByMain = await this.resolvePeerIp(aux, main);
       if (!isIP(mainIpAsSeenByAux) || !isIP(auxIpAsSeenByMain)) {
-        throw new Error('Не удалось достоверно определить публичные IP обоих узлов. Stage 2 остановлен до изменений MAIN.');
+        throwError('Не удалось достоверно определить публичные IP обоих узлов. Stage 2 остановлен до изменений MAIN.');
       }
       await this.verifyAuxFirewall(aux, mainIpAsSeenByAux, settings.auxPort);
 
@@ -985,7 +1648,7 @@ export class DeployService {
         buildHardeningScript(auxIpAsSeenByMain, 'main', clientPort, false),
         900000
       );
-      if (!hardeningOutput.includes('CASCADE_HARDENING_OK')) throw new Error('Hardening MAIN не подтвердил завершение.');
+      if (!hardeningOutput.includes('CASCADE_HARDENING_OK')) throwError('Hardening MAIN не подтвердил завершение.');
       await this.rebootIfRequired(main);
 
       this.emit('main-install', 'running', `Устанавливаю 3x-ui ${XUI_VERSION} на MAIN с loopback-only панелью.`);
@@ -1144,8 +1807,7 @@ export class DeployService {
       return ready;
     } catch (error) {
       const message = safeError(error);
-      const failed: MainDeployState = { ...state, status: 'incomplete', finishedAt: Date.now(), message };
-      snapshot.mainStage = failed;
+      snapshot.mainStage = { ...state, status: 'incomplete', finishedAt: Date.now(), message };
       await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`).catch(() => undefined);
       this.store.updateServerStatus(main.id, 'degraded', message);
       this.store.updateCascadeStatus(cascade.id, 'incomplete');
@@ -1168,7 +1830,6 @@ export class DeployService {
       existing: { mainXui: mainReport.xuiInstalled === true, auxXray: auxReport.xrayInstalled === true }
     };
   }
-
   async fullDeploy(): Promise<DeployResult> {
     const cascade = this.store.getCascade();
     if (!cascade) throw new Error('Сначала сохраните конфигурацию MAIN и AUX в мастере «Новый каскад».');
@@ -1199,7 +1860,7 @@ export class DeployService {
       const mainIpForAux = await this.resolvePeerIp(main, aux);
       this.emit('hardening', 'running', 'Применяю обязательный харденинг сначала на AUX, затем на MAIN.');
       const hardened = await this.harden([main.id, aux.id], true);
-      if (!hardened.ok) throw new Error(`Харденинг не завершён: ${hardened.results.find((r) => !r.ok)?.message ?? 'неизвестная ошибка'}`);
+      if (!hardened.ok) throwError(`Харденинг не завершён: ${hardened.results.find((r) => !r.ok)?.message ?? 'неизвестная ошибка'}`);
       await this.rebootIfRequired(aux);
       await this.rebootIfRequired(main);
 
@@ -1305,7 +1966,7 @@ export class DeployService {
         subscriptionPort = Number(panelSettings.subPort ?? 0);
         assembled = await api.getAssembledConfig();
       });
-      if (!assembled) throw new Error('Не удалось получить активную конфигурацию Xray MAIN после применения шаблона.');
+      if (!assembled) throwError('Не удалось получить активную конфигурацию Xray MAIN после применения шаблона.');
       verifyAssembledMainConfig(assembled, {
         clientPort: cascadeSettings.clientPort, clientUuid: snapshot.clientUuid,
         clientShortId: snapshot.clientShortId, clientSni: cascadeSettings.clientSni,
@@ -1583,10 +2244,9 @@ export class DeployService {
     this.ipLogSyncInFlight = true;
     try {
       return await this.withMainPanelApi(async (api) => {
-        let grouped: Record<string, PanelClientIpInfo[]> = {};
-        try { grouped = await api.getClientIpsByGuid(); }
+        const grouped: Record<string, PanelClientIpInfo[]> = {};
+        try { Object.assign(grouped, await api.getClientIpsByGuid()); }
         catch {
-          grouped = {};
           const clients = await api.listClients();
           for (const client of clients) {
             const clientEmail = typeof client.email === 'string' ? client.email.trim() : '';
@@ -2108,7 +2768,6 @@ printf '%s\\n' "$out" | grep -Ei 'failed|error|invalid|cannot|not found' | tail 
     aux: ServerRecord,
     settings: CascadeRecord['settings'],
     snapshot: DeploymentSecrets,
-    expectedAux: { host: string; port: number; uuid: string; publicKey: string; shortId: string; sni: string },
     mainIp: string
   ): Promise<{ auxEgressIp: string; clientChainIp: string }> {
     await this.verifyAux(aux, settings.auxPort);
@@ -2128,16 +2787,17 @@ printf '%s\\n' "$out" | grep -Ei 'failed|error|invalid|cannot|not found' | tail 
       const inbounds = await api.listInbounds();
       const inbound = inbounds.find((item) => item.remark === 'Cascade VPN Manager');
       if (!inbound || inbound.enable !== true) throw new Error('Клиентский inbound MAIN отсутствует или выключен после Stage 3.');
+      const managedTargetHost = readValidatedManagedInboundTarget(inbound);
       assertManagedInboundCompatible(inbound as Record<string, unknown>, {
         port: settings.clientPort, uuid: snapshot.clientUuid, privateKey: snapshot.clientPrivateKey,
         shortId: snapshot.clientShortId, sni: settings.clientSni,
-        targetHost: settings.clientCoverTarget ?? settings.clientSni, enabled: true, network: 'tcp'
+        targetHost: managedTargetHost, enabled: true, network: 'tcp'
       });
       const assembled = await api.getAssembledConfig();
       verifyAssembledMainConfig(assembled, {
         clientPort: settings.clientPort, clientUuid: snapshot.clientUuid,
         clientShortId: snapshot.clientShortId, clientSni: settings.clientSni,
-        clientTargetHost: settings.clientCoverTarget ?? settings.clientSni,
+        clientTargetHost: managedTargetHost,
         auxHost: aux.host, auxPort: settings.auxPort, auxUuid: snapshot.auxUuid,
         auxPublicKey: snapshot.auxPublicKey, auxShortId: snapshot.auxShortId, auxSni: settings.auxSni,
         dnsRouting: settings.dnsRouting,
@@ -2168,7 +2828,7 @@ printf '%s\\n' "$out" | grep -Ei 'failed|error|invalid|cannot|not found' | tail 
 
   private async verifyAux(aux: ServerRecord, port: number): Promise<void> {
     const expected = XRAY_VERSION.replace(/^v/, '');
-    const { stdout, stderr } = await this.ssh.exec(aux.id, `set -Eeuo pipefail
+    const { stdout } = await this.ssh.exec(aux.id, `set -Eeuo pipefail
 systemctl is-active --quiet xray
 version_output=$(xray version 2>&1)
 actual=$(printf '%s\n' "$version_output" | head -n 1 | grep -Eo 'v?[0-9]+\.[0-9]+\.[0-9]+' | head -n 1 | sed 's/^v//' || true)
@@ -2244,7 +2904,9 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
         changed = true;
         const verifiedList = await api.listInbounds();
         const verified = verifiedList.find((item) => Number(item.id) === inboundId);
-        if (!verified) throw new Error('После изменения cover target inbound MAIN пропал из 3x-ui.');
+        if (!verified) {
+          throwError('После изменения cover target inbound MAIN пропал из 3x-ui.');
+        }
         assertManagedInboundCompatible(verified as Record<string, unknown>, expectation(target));
         const assembled = await api.getAssembledConfig();
         verifyAssembledMainConfig(assembled, {
@@ -2261,7 +2923,9 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
             await api.restartXray();
             const rollbackList = await api.listInbounds();
             const rolledBack = rollbackList.find((item) => Number(item.id) === inboundId);
-            if (!rolledBack) throw new Error('inbound не найден после отката');
+            if (!rolledBack) {
+              throwError('inbound не найден после отката');
+            }
             assertManagedInboundCompatible(rolledBack as Record<string, unknown>, expectation(previousTarget));
           } catch (rollbackError) {
             throw new Error(`Cover target не подтверждён (${safeError(error)}); автоматический откат также не подтверждён (${safeError(rollbackError)}).`);
@@ -2296,30 +2960,256 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
     if (!cascade) return false;
     const main = this.store.getServer(cascade.mainServerId);
     if (!main || !main.hostKeyFingerprint) return false;
+    let syncError = '';
     try {
-      const base = candidatesOverride?.length
-        ? [...new Set([
-          cascade.settings.clientSni.trim().toLowerCase(),
-          'timeweb.com',
-          ...candidatesOverride.map((value) => value.trim().toLowerCase()).filter(Boolean)
-        ])]
-        : resolveCoverTargetCandidates(cascade.settings);
+      const base = resolveCoverTargetCandidates({
+        coverTargetCandidates: candidatesOverride?.length
+          ? candidatesOverride
+          : cascade.settings.coverTargetCandidates,
+        clientSni: cascade.settings.clientSni
+      });
       const result = await this.ssh.execScript(main.id, buildCoverPoolSyncScript(base), 20000);
-      if (!result.stdout.includes('CASCADE_COVER_POOL_SAVED=1')) throw new Error('сервер не подтвердил запись pool.json');
-      return true;
+      if (!result.stdout.includes('CASCADE_COVER_POOL_SAVED=1')) {
+        syncError = 'сервер не подтвердил запись pool.json';
+      } else {
+        return true;
+      }
     } catch (error) {
-      this.store.addEvent('warning', 'Пул SNI на MAIN', `Не удалось сохранить пул на сервере: ${safeError(error)}`);
+      syncError = safeError(error);
+    }
+    this.store.addEvent('warning', 'Пул SNI на MAIN', `Не удалось сохранить пул на сервере: ${syncError}`);
+    return false;
+  }
+
+  private coverAutoStandbyServers(activeAuxId: string): ServerRecord[] {
+    return this.store.listServers()
+      .filter((server) => server.id !== activeAuxId && server.role === 'aux-standby' && Boolean(server.hostKeyFingerprint))
+      .sort((a, b) => Number(b.status === 'ready') - Number(a.status === 'ready') || a.createdAt - b.createdAt);
+  }
+
+  private async setupCoverAutoAuxHelper(
+    server: ServerRecord,
+    cascadeId: string,
+    publicKey: string,
+    helperScript: string
+  ): Promise<void> {
+    const result = await this.ssh.execScript(
+      server.id,
+      buildCoverAutoAuxSetupScript({ cascadeId, publicKey, helperScript }),
+      30000
+    );
+    if (!result.stdout.includes('CASCADE_AUX_AGENT_SETUP=1')) {
+      throw new Error(safeError(result.stderr || result.stdout || 'нет ответа'));
+    }
+  }
+
+  private async probeCoverAutoAuxHelper(
+    mainId: string,
+    target: ServerRecord,
+    knownHostLine: string
+  ): Promise<{ ok: boolean; sni: string; egressIp: string; error: string }> {
+    const result = await this.ssh.execScript(
+      mainId,
+      buildCoverAutoAuxAccessProbeScript({
+        host: target.host,
+        sshPort: target.sshPort,
+        sshUser: target.sshUser,
+        knownHostsLine: knownHostLine
+      }),
+      60000,
+      { allowNonZeroExit: true }
+    );
+    const rawSni = result.stdout.match(/^CASCADE_AUX_SNI=([^\r\n]+)$/m)?.[1]?.trim().toLowerCase() ?? '';
+    const sni = rawSni && sniHostnameSchema.safeParse(rawSni).success ? rawSni : '';
+    const rawEgress = result.stdout.match(/^CASCADE_AUX_EGRESS_IP=([^\r\n]+)$/m)?.[1]?.trim() ?? '';
+    const egressIp = isIpv4Address(rawEgress) ? rawEgress : '';
+    const ok = Boolean(sni && egressIp) && !result.stdout.includes('CASCADE_AUX_ERROR=');
+    const error = ok
+      ? ''
+      : safeError(result.stderr || result.stdout || `helper-доступ с MAIN не подтверждён (код ${result.code ?? 'неизвестен'})`);
+    return { ok, sni, egressIp, error };
+  }
+
+  /** Prepare a trusted standby AUX through the same Stage 1 pipeline as the active AUX. */
+  private async prepareCoverAutoStandby(
+    main: ServerRecord,
+    standby: ServerRecord,
+    settings: CascadeRecord['settings'],
+    snapshot: DeploymentSecrets,
+    preferredAuxSni: string
+  ): Promise<void> {
+    const report = await this.ssh.preflight(standby.id);
+    this.assertPreflight(standby, report);
+    const lowMemoryAux = (report.memoryMb ?? 0) < 900;
+    if (lowMemoryAux && (report.swapMb ?? 0) < 512) {
+      throw new Error('Low-Memory AUX требует минимум 512 MiB активного SWAP. Hardening и установка остановлены до изменений.');
+    }
+    await this.assertPortAvailable(standby.id, report, settings.auxPort, 'порт Xray AUX', ['xray']);
+    const mainPeerIp = await this.resolvePeerIp(main, standby);
+    if (!isIP(mainPeerIp)) throw new Error('Не удалось получить достоверный IP MAIN. Порт AUX останется закрытым.');
+
+    const candidates: string[] = [];
+    for (const raw of [preferredAuxSni, settings.auxSni]) {
+      const value = raw.trim().toLowerCase();
+      if (value && !candidates.includes(value)) candidates.push(value);
+    }
+    let sni = '';
+    let lastProbeMessage = '';
+    for (const candidate of candidates) {
+      this.emit('cover-auto-standby', 'running', `Проверяю SNI ${candidate} с резервного AUX ${standby.host} перед Stage 1.`);
+      const probe = await this.probeSni(standby.id, candidate);
+      if (probe.ok) {
+        sni = candidate;
+        break;
+      }
+      lastProbeMessage = probe.message;
+    }
+    if (!sni) throw new Error(lastProbeMessage || 'SNI AUX недоступен с резервного сервера.');
+
+    this.emit('cover-auto-standby', 'running', `Готовлю резервный AUX ${standby.host} через Stage 1 (харденинг, Xray, firewall).`);
+    const hardeningOutput = await this.ssh.applyScriptAndVerify(
+      standby.id,
+      buildHardeningScript(mainPeerIp, 'aux', settings.auxPort, true, lowMemoryAux),
+      900000
+    );
+    if (!hardeningOutput.includes('CASCADE_HARDENING_OK')) {
+      throw new Error('Скрипт харденинга AUX не подтвердил завершение.');
+    }
+    await this.rebootIfRequired(standby);
+    await this.installAux(standby, settings.auxPort, sni, snapshot);
+    await this.verifyAux(standby, settings.auxPort);
+    await this.verifyAuxFirewall(standby, mainPeerIp, settings.auxPort);
+  }
+
+  private async coverScanCidrForHost(host: string): Promise<string> {
+    const value = host.trim();
+    let ip = '';
+    if (isIP(value) === 4) {
+      ip = value;
+    } else if (isIP(value) === 0) {
+      try {
+        const resolved = await lookup(value, { family: 4 });
+        if (isIP(resolved.address) === 4) ip = resolved.address;
+      } catch {
+        return '';
+      }
+    }
+    return ip ? `${ip.replace(/\.\d+$/, '.0')}/24` : '';
+  }
+
+  /**
+   * After the active AUX changes, rescan the /24 neighbors of MAIN and the new
+   * AUX, probe discovered domains from both servers and replace the SNI pool
+   * with the best working candidates. Best-effort: failures keep the old pool.
+   */
+  async refreshCoverPoolAfterAuxChange(auxId: string): Promise<boolean> {
+    const scanner = this.sniScanner;
+    if (!scanner) return false;
+    const cascade = this.store.getCascade();
+    if (!cascade) return false;
+    const main = this.store.getServer(cascade.mainServerId);
+    const aux = this.store.getServer(auxId);
+    if (!main || !aux) return false;
+    if (cascade.auxServerId !== aux.id) return false;
+    const guardKey = `${cascade.id}:${aux.id}`;
+    if (this.coverPoolRescanInFlight.has(guardKey)) return false;
+    this.coverPoolRescanInFlight.add(guardKey);
+    try {
+      const cidrs = new Set<string>();
+      for (const server of [main, aux]) {
+        const cidr = await this.coverScanCidrForHost(server.host);
+        if (cidr) cidrs.add(cidr);
+      }
+      if (!cidrs.size) {
+        this.store.addEvent('warning', 'Скан SNI после смены AUX', `Не удалось определить IPv4-сеть MAIN/AUX ${aux.host}; пул SNI оставлен без изменений.`);
+        return false;
+      }
+      const discovered = new Map<string, number>();
+      let scanSucceeded = false;
+      for (const cidr of cidrs) {
+        this.emit('cover-pool-scan', 'running', `Сканирую SNI в сети ${cidr} после смены AUX на ${aux.host}.`);
+        try {
+          const results = await scanner.scan(cidr, (progress) => {
+            this.emit('cover-pool-scan', 'running', `Скан ${progress.cidr}: ${progress.scanned}/${progress.total}, найдено ${progress.found}`);
+          });
+          scanSucceeded = true;
+          for (const item of results) {
+            if (!item.domain) continue;
+            const previous = discovered.get(item.domain);
+            discovered.set(item.domain, previous === undefined ? item.latencyMs : Math.min(previous, item.latencyMs));
+          }
+        } catch (error) {
+          this.store.addEvent('warning', 'Скан SNI после смены AUX', `Не удалось просканировать сеть ${cidr}: ${safeError(error)}`);
+        }
+      }
+      if (!scanSucceeded) return false;
+      const probeList = [...discovered.entries()]
+        .sort((a, b) => a[1] - b[1])
+        .slice(0, 40)
+        .map(([domain]) => domain);
+      if (!probeList.length) {
+        this.store.addEvent('warning', 'Скан SNI после смены AUX', `Сканирование сетей ${[...cidrs].join(', ')} не нашло доменов с TLS 1.3 и h2; пул SNI оставлен без изменений.`);
+        return false;
+      }
+      this.emit('cover-pool-scan', 'running', `Проверяю ${probeList.length} найденных SNI с MAIN и новым AUX ${aux.host}.`);
+      const mainProbes = await this.probeSniBatch(main.id, probeList);
+      const auxProbes = await this.probeSniBatch(aux.id, probeList);
+      const mainByDomain = new Map(mainProbes.map((item) => [item.sni, item]));
+      const auxByDomain = new Map(auxProbes.map((item) => [item.sni, item]));
+      const ranked = probeList
+        .map((domain) => {
+          const mainProbe = mainByDomain.get(domain);
+          const auxProbe = auxByDomain.get(domain);
+          const score = (mainProbe?.ok ? 1 : 0) + (auxProbe?.ok ? 1 : 0);
+          const latencies = [mainProbe?.latencyMs, auxProbe?.latencyMs].filter(
+            (value): value is number => typeof value === 'number'
+          );
+          return {
+            domain,
+            score,
+            avgLatency: latencies.length
+              ? Math.round(latencies.reduce((sum, value) => sum + value, 0) / latencies.length)
+              : 999999
+          };
+        })
+        .filter((item) => item.score > 0)
+        .sort((a, b) => b.score - a.score || a.avgLatency - b.avgLatency)
+        .slice(0, 20)
+        .map((item) => item.domain);
+      if (!ranked.length) {
+        this.store.addEvent('warning', 'Скан SNI после смены AUX', `Ни один найденный домен не прошёл проверку с MAIN и AUX ${aux.host}; пул SNI оставлен без изменений.`);
+        return false;
+      }
+      const saved = await this.persistCoverPool(ranked);
+      this.store.addEvent(
+        saved ? 'success' : 'warning',
+        'Скан SNI после смены AUX',
+        saved
+          ? `Пул SNI обновлён после смены AUX на ${aux.host}: ${ranked.length} лучших доменов проверены с MAIN и новым AUX и сохранены в профиле и на MAIN.`
+          : `Пул SNI после смены AUX на ${aux.host} сохранён в профиле, но MAIN не подтвердил запись pool.json.`
+      );
+      return saved;
+    } catch (error) {
+      this.store.addEvent('warning', 'Скан SNI после смены AUX', `Не удалось обновить пул SNI после смены AUX на ${aux.host}: ${safeError(error)}`);
       return false;
+    } finally {
+      this.coverPoolRescanInFlight.delete(guardKey);
     }
   }
 
   /** Install the server-side watchdog on MAIN. It keeps working with the app closed. */
-  async installCoverAutoAgent(intervalSec: number, currentTargetOverride?: string): Promise<CoverAutoStatus> {
+  async installCoverAutoAgent(
+    intervalSec: number,
+    currentTargetOverride?: string,
+    preserved?: { originalTarget?: string; originalAuxSni?: string; currentAuxSni?: string },
+    autoFailoverAuxOverride?: boolean
+  ): Promise<CoverAutoStatus> {
     const cascade = this.store.getCascade();
     if (!cascade) throw new Error('Сначала сохраните конфигурацию MAIN и AUX в мастере «Новый каскад».');
     const main = this.requireServer(cascade.mainServerId);
     if (main.role !== 'main' || !main.hostKeyFingerprint) throw new Error('Агент устанавливается только на подтверждённый MAIN.');
     const aux = this.requireServer(cascade.auxServerId);
+    if (aux.role !== 'aux' || !aux.hostKeyFingerprint) throw new Error('Для управления SNI AUX сначала подтвердите SSH host key AUX.');
     const ref = `${DEPLOY_SECRET_PREFIX}${cascade.id}`;
     const raw = await this.secrets.get(ref);
     if (!raw) throw new Error('Защищённый снапшот каскада не найден. Сначала завершите Stage 3.');
@@ -2329,11 +3219,73 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
     if (!snapshot.panelUsername || !snapshot.panelPassword || !snapshot.panelWebBasePath || !snapshot.clientUuid || !snapshot.clientPublicKey || !snapshot.clientShortId) {
       throw new Error('В снапшоте отсутствуют данные, необходимые для агента авто-замены.');
     }
+    if (!snapshot.auxUuid || !snapshot.auxPublicKey || !snapshot.auxShortId) {
+      throw new Error('В снапшоте отсутствуют ключи AUX, необходимые для автоматического failover.');
+    }
     const panelPort = snapshot.mainStage?.panelPort ?? snapshot.deployInfo?.panelPort ?? cascade.settings.panelPort;
     if (!Number.isInteger(panelPort)) throw new Error('Не удалось определить порт панели MAIN.');
     const candidates = resolveCoverTargetCandidates(cascade.settings);
-    const currentTarget = currentTargetOverride ?? cascade.settings.clientCoverTarget ?? cascade.settings.clientSni;
-    const config = {
+    const originalTarget = preserved?.originalTarget || cascade.settings.clientSni;
+    const currentTarget = currentTargetOverride ?? cascade.settings.clientCoverTarget ?? originalTarget;
+    const originalAuxSni = preserved?.originalAuxSni || cascade.settings.auxSni;
+    const preservedAuxSni = preserved?.currentAuxSni || cascade.settings.auxSni;
+    const appSettings = this.store.getSettings();
+    const failoverEnabled = typeof autoFailoverAuxOverride === 'boolean'
+      ? autoFailoverAuxOverride
+      : appSettings.autoFailoverAux === true;
+    const helperScript = buildCoverAutoAuxHelperScript(cascade.settings.auxPort);
+
+    // Create/keep the restricted key on MAIN and authorize the helper on the
+    // active AUX. The key is reused for prepared standby AUX servers.
+    const keyResult = await this.ssh.execScript(main.id, buildCoverAutoAuxKeyScript(), 30000);
+    const publicKey = keyResult.stdout.match(/^CASCADE_AUX_PUBLIC_KEY=(.+)$/m)?.[1]?.trim() ?? '';
+    if (!/^ssh-ed25519 [A-Za-z0-9+/=]{20,200}$/.test(publicKey)) {
+      throw new Error(`Не удалось создать отдельный SSH-ключ агента для AUX: ${safeError(keyResult.stderr || keyResult.stdout || 'нет ответа')}`);
+    }
+
+    const activeKnownHostLine = await this.ssh.hostKnownHostsLine(aux.id);
+    try {
+      await this.setupCoverAutoAuxHelper(aux, cascade.id, publicKey, helperScript);
+    } catch (error) {
+      throw new Error(`Ограниченный помощник SNI AUX не установлен: ${safeError(error)}`);
+    }
+    const activeAccess = await this.probeCoverAutoAuxHelper(main.id, aux, activeKnownHostLine);
+    if (!activeAccess.ok) {
+      throw new Error(`Ограниченный помощник SNI AUX не подтвердил доступ с MAIN: ${activeAccess.error}`);
+    }
+
+    const knownHostLines = [activeKnownHostLine.trim()];
+    const standbyConfigs: CoverAutoStandby[] = [];
+    for (const standby of this.coverAutoStandbyServers(aux.id)) {
+      try {
+        const knownHostLine = await this.ssh.hostKnownHostsLine(standby.id);
+        let access = await this.probeCoverAutoAuxHelper(main.id, standby, knownHostLine);
+        let preparedNow = false;
+        if (!access.ok) {
+          this.store.addEvent('info', 'Подготовка резервного AUX', `Резервный AUX ${standby.label} (${standby.host}) ещё не подготовлен; выполняю Stage 1.`);
+          await this.prepareCoverAutoStandby(main, standby, cascade.settings, snapshot, activeAccess.sni || preservedAuxSni);
+          preparedNow = true;
+        }
+        // Always rewrite the helper on trusted standbys (including already
+        // prepared ones) so the installed script matches the current agent.
+        await this.setupCoverAutoAuxHelper(standby, cascade.id, publicKey, helperScript);
+        if (preparedNow) {
+          access = await this.probeCoverAutoAuxHelper(main.id, standby, knownHostLine);
+        }
+        if (!access.ok) {
+          this.store.addEvent('warning', 'Подготовка резервного AUX', `Резервный AUX ${standby.label} (${standby.host}) исключён из failover: helper-доступ с MAIN не подтверждён: ${access.error}`);
+          continue;
+        }
+        knownHostLines.push(knownHostLine.trim());
+        standbyConfigs.push({ id: standby.id, host: standby.host, sshPort: standby.sshPort, sshUser: standby.sshUser });
+        this.store.addEvent('success', 'Подготовка резервного AUX', `Резервный AUX ${standby.label} (${standby.host}) готов к автоматическому переключению.`);
+      } catch (error) {
+        this.store.addEvent('warning', 'Подготовка резервного AUX', `Резервный AUX ${standby.label} (${standby.host}) исключён из failover: ${safeError(error)}`);
+      }
+    }
+
+    const currentAuxSni = activeAccess.sni || preservedAuxSni;
+    const config: CoverAutoConfigInput = {
       panelPort,
       basePath: snapshot.panelWebBasePath,
       username: snapshot.panelUsername,
@@ -2343,27 +3295,57 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
       clientPublicKey: snapshot.clientPublicKey,
       clientShortId: snapshot.clientShortId,
       clientSni: cascade.settings.clientSni,
-      originalTarget: cascade.settings.clientSni,
+      originalTarget,
       currentTarget,
+      auxServerId: aux.id,
       auxHost: aux.host,
+      auxPort: cascade.settings.auxPort,
+      auxSshPort: aux.sshPort,
+      auxSshUser: aux.sshUser,
+      auxUuid: snapshot.auxUuid,
+      auxPublicKey: snapshot.auxPublicKey,
+      auxShortId: snapshot.auxShortId,
+      originalAuxSni,
+      currentAuxSni,
+      autoFailoverAux: failoverEnabled,
+      standbys: standbyConfigs,
       candidates,
       intervalSec
+    };
+    const state = {
+      currentTarget,
+      originalTarget,
+      currentAuxSni,
+      originalAuxSni,
+      auxServerId: aux.id,
+      auxHost: aux.host,
+      auxPort: cascade.settings.auxPort,
+      auxSshPort: aux.sshPort,
+      auxSshUser: aux.sshUser,
+      auxEgressIp: activeAccess.egressIp
     };
     const files: Record<string, string> = {
       'config.json': buildCoverAutoConfig(config),
       'pool.json': buildCoverPoolBody(candidates),
-      'state.json': JSON.stringify({ currentTarget, originalTarget: cascade.settings.clientSni }, null, 2),
+      'state.json': JSON.stringify(state, null, 2),
       'e2e.sh': buildCoverAutoE2eScript(config),
+      'e2e_aux.sh': buildCoverAutoAuxE2eScript(config),
       'probe.sh': buildCoverAutoGenericProbeScript(),
+      'aux_known_hosts': knownHostLines.join('\n') + '\n',
       'agent.py': buildCoverAutoAgentScript()
     };
     const result = await this.ssh.execScript(main.id, buildCoverAutoInstallScript(files), 90000);
     if (!result.stdout.includes('CASCADE_COVER_AUTO_INSTALLED=1')) {
       throw new Error(`Установка агента на MAIN не подтверждена: ${safeError(result.stderr || result.stdout || 'нет ответа')}`);
     }
-    const appSettings = this.store.getSettings();
-    this.store.saveSettings({ ...appSettings, autoCoverTarget: false, serverSideCoverAuto: true });
-    this.store.addEvent('success', 'Авто-замена cover target', `Агент установлен на MAIN. Проверка каждые ${intervalSec} с, без участия приложения.`);
+    this.store.saveSettings({
+      ...appSettings,
+      autoFailoverAux: failoverEnabled,
+      monitorIntervalSec: intervalSec,
+      autoCoverTarget: false,
+      serverSideCoverAuto: true
+    });
+    this.store.addEvent('success', 'Авто-замена cover target', `Агент установлен на MAIN: управляет cover target MAIN, SNI AUX и failover резервных AUX (подготовлено: ${standbyConfigs.length}). Проверка каждые ${intervalSec} с, без участия приложения.`);
     return this.getCoverAutoStatus();
   }
 
@@ -2371,34 +3353,115 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
     const cascade = this.store.getCascade();
     if (!cascade) throw new Error('Каскад не настроен.');
     const main = this.requireServer(cascade.mainServerId);
+    const aux = this.store.getServer(cascade.auxServerId);
     const result = await this.ssh.execScript(main.id, buildCoverAutoUninstallScript(), 30000);
     if (!result.stdout.includes('CASCADE_COVER_AUTO_REMOVED=1')) {
       throw new Error(`Удаление агента с MAIN не подтверждено: ${safeError(result.stderr || result.stdout || 'нет ответа')}`);
     }
     const appSettings = this.store.getSettings();
     this.store.saveSettings({ ...appSettings, serverSideCoverAuto: false });
-    this.store.addEvent('success', 'Авто-замена cover target', 'Агент удалён с MAIN.');
+    const cleanupTargets: ServerRecord[] = [];
+    if (aux) cleanupTargets.push(aux);
+    for (const server of this.store.listServers()) {
+      if (server.role !== 'aux-standby' || !server.hostKeyFingerprint) continue;
+      if (!cleanupTargets.some((item) => item.id === server.id)) cleanupTargets.push(server);
+    }
+    const cleanupFailures: string[] = [];
+    let cleanedCount = 0;
+    for (const target of cleanupTargets) {
+      if (!target.hostKeyFingerprint) continue;
+      let cleanupError = '';
+      try {
+        const cleanup = await this.ssh.execScript(
+          target.id,
+          buildCoverAutoAuxCleanupScript(cascade.id),
+          30000,
+          { allowNonZeroExit: true }
+        );
+        if (!cleanup.stdout.includes('CASCADE_AUX_AGENT_CLEANED=1')) {
+          cleanupError = safeError(cleanup.stderr || cleanup.stdout || 'нет ответа');
+        } else {
+          cleanedCount += 1;
+        }
+      } catch (error) {
+        cleanupError = safeError(error);
+      }
+      if (cleanupError) cleanupFailures.push(`${target.label} (${target.host}): ${cleanupError}`);
+    }
+    if (cleanupFailures.length) {
+      this.store.addEvent('warning', 'Авто-замена cover target', `Агент удалён с MAIN, но очистка ключа/помощника не подтверждена: ${cleanupFailures.join('; ')}`);
+    }
+    const allCleaned = cleanupFailures.length === 0;
+    this.store.addEvent(allCleaned ? 'success' : 'warning', 'Авто-замена cover target', allCleaned
+      ? `Агент удалён с MAIN; доступ агента к AUX отозван (серверов очищено: ${cleanedCount}).`
+      : 'Агент удалён с MAIN; очистка доступа к AUX требует проверки.');
     return this.getCoverAutoStatus();
   }
 
+  /** Best-effort cleanup of the helper/key on a server before its record is removed. */
+  async cleanupCoverAutoAuxOnServer(serverId: string): Promise<boolean> {
+    const cascade = this.store.getCascade();
+    const server = this.store.getServer(serverId);
+    if (!cascade || !server || !server.hostKeyFingerprint) return false;
+    let cleanupError = '';
+    try {
+      const cleanup = await this.ssh.execScript(
+        serverId,
+        buildCoverAutoAuxCleanupScript(cascade.id),
+        30000,
+        { allowNonZeroExit: true }
+      );
+      if (cleanup.stdout.includes('CASCADE_AUX_AGENT_CLEANED=1')) return true;
+      cleanupError = safeError(cleanup.stderr || cleanup.stdout || 'нет ответа');
+    } catch (error) {
+      cleanupError = safeError(error);
+    }
+    this.store.addEvent('warning', 'Авто-замена cover target', `Не удалось очистить helper агента на ${server.label} (${server.host}): ${cleanupError}`);
+    return false;
+  }
+
+  /** Best-effort reinstall/sync of an already installed server-side agent after settings or standby changes. */
+  async syncCoverAutoAgent(): Promise<void> {
+    const settings = this.store.getSettings();
+    if (!settings.serverSideCoverAuto || !this.store.getCascade()) return;
+    try {
+      await this.installCoverAutoAgent(settings.monitorIntervalSec);
+    } catch (error) {
+      this.store.addEvent('warning', 'Авто-замена cover target', `Не удалось синхронизировать серверный агент: ${safeError(error)}`);
+    }
+  }
+
   async getCoverAutoStatus(): Promise<CoverAutoStatus> {
-    const empty: CoverAutoStatus = { installed: false, active: false, agentVersion: 0, originalTarget: '', currentTarget: '', events: [] };
+    const empty: CoverAutoStatus = { installed: false, active: false, agentVersion: 0, originalTarget: '', currentTarget: '', originalAuxSni: '', currentAuxSni: '', events: [] };
     const cascade = this.store.getCascade();
     if (!cascade) return empty;
     const main = this.store.getServer(cascade.mainServerId);
     if (!main || !main.hostKeyFingerprint) return empty;
+    const agentPaused = (this.coverAutoPause.get(main.id)?.depth ?? 0) > 0;
     const result = await this.ssh.execScript(main.id, buildCoverAutoStatusScript(), 20000, { allowNonZeroExit: true });
     const active = (result.stdout.match(/^CASCADE_AGENT_ACTIVE=(\S+)$/m)?.[1] ?? 'inactive') === 'active';
     const installed = (result.stdout.match(/^CASCADE_AGENT_INSTALLED=(\d+)$/m)?.[1] ?? '0') === '1';
     const agentVersion = Number(result.stdout.match(/^CASCADE_AGENT_VERSION=(\d+)$/m)?.[1] ?? 0);
     let state: Record<string, unknown> = {};
     try {
-      const parsed: unknown = JSON.parse(result.stdout.match(/^CASCADE_AGENT_STATE=(.*)$/m)?.[1] ?? '{}');
+      // state.json is written without a trailing newline by the agent; the
+      // delimited block keeps it separate from the events marker.
+      const stateBlock = result.stdout.match(/CASCADE_AGENT_STATE_BEGIN\r?\n([\s\S]*?)CASCADE_AGENT_STATE_END/)?.[1];
+      const legacyStateLine = result.stdout.match(/^CASCADE_AGENT_STATE=(.*)$/m)?.[1];
+      const rawState = (stateBlock ?? legacyStateLine ?? '').trim() || '{}';
+      const parsed: unknown = JSON.parse(rawState);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) state = parsed as Record<string, unknown>;
     } catch { /* keep empty state */ }
     const originalTarget = typeof state.originalTarget === 'string' ? state.originalTarget : cascade.settings.clientSni;
     const currentTarget = typeof state.currentTarget === 'string' ? state.currentTarget : (cascade.settings.clientCoverTarget ?? originalTarget);
-    const eventsBlock = result.stdout.match(/CASCADE_AGENT_EVENTS_BEGIN\n([\s\S]*?)CASCADE_AGENT_EVENTS_END/)?.[1] ?? '';
+    const parseStateSni = (value: unknown): string => {
+      if (typeof value !== 'string') return '';
+      const normalized = value.trim().toLowerCase();
+      return normalized && sniHostnameSchema.safeParse(normalized).success ? normalized : '';
+    };
+    const originalAuxSni = parseStateSni(state.originalAuxSni) || cascade.settings.auxSni;
+    const currentAuxSni = parseStateSni(state.currentAuxSni) || cascade.settings.auxSni;
+    const eventsBlock = result.stdout.match(/CASCADE_AGENT_EVENTS_BEGIN\r?\n([\s\S]*?)CASCADE_AGENT_EVENTS_END/)?.[1] ?? '';
     const events: CoverAutoEvent[] = [];
     for (const line of eventsBlock.split(/\r?\n/)) {
       if (!line.trim()) continue;
@@ -2407,31 +3470,144 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
         if (parsed && typeof parsed === 'object') {
           const item = parsed as Record<string, unknown>;
           const rawTs = Number(item.ts) || 0;
+          const action = String(item.action ?? 'skip') as CoverAutoEvent['action'];
+          const reason = String(item.reason ?? '');
+          const rawScope = String(item.scope ?? '');
+          const hasExplicitScope = rawScope === 'main' || rawScope === 'aux' || rawScope === 'vpn';
+          const scope = hasExplicitScope ? rawScope : inferCoverAutoEventScope(action, reason);
           events.push({
             ts: rawTs > 0 && rawTs < 1_000_000_000_000 ? rawTs * 1000 : rawTs,
-            action: String(item.action ?? 'skip') as CoverAutoEvent['action'],
+            action,
             from: String(item.from ?? ''),
             to: String(item.to ?? ''),
             ok: typeof item.ok === 'boolean' ? item.ok : null,
-            reason: String(item.reason ?? '')
+            reason,
+            scope,
+            ...(hasExplicitScope ? {} : { inferredScope: true })
           });
         }
       } catch { /* skip malformed line */ }
     }
-    if (currentTarget !== (cascade.settings.clientCoverTarget ?? originalTarget)) {
-      const saved = this.store.saveCascade(cascade.mainServerId, cascade.auxServerId, { ...cascade.settings, clientCoverTarget: currentTarget });
-      this.store.updateCascadeStatus(saved.id, cascade.status);
+    // Re-read after SSH so concurrent status polls cannot log the same sync twice.
+    const latest = this.store.getCascade() ?? cascade;
+    const nextSettings = { ...latest.settings };
+    let cascadeChanged = false;
+    const previousTarget = latest.settings.clientCoverTarget ?? originalTarget;
+    const targetChanged = currentTarget !== previousTarget;
+    if (targetChanged) {
+      nextSettings.clientCoverTarget = currentTarget;
+      cascadeChanged = true;
     }
-    const status: CoverAutoStatus = { installed, active, agentVersion, originalTarget, currentTarget, events: events.reverse() };
+    const stateAuxServerId = typeof state.auxServerId === 'string' ? state.auxServerId.trim() : '';
+    const stateAuxHost = typeof state.auxHost === 'string' ? state.auxHost.trim().toLowerCase() : '';
+    let failoverServer: ServerRecord | undefined;
+    let rejectedAuxSwitch = false;
+    if (stateAuxServerId && stateAuxServerId !== latest.auxServerId) {
+      const candidate = !agentPaused ? this.store.getServer(stateAuxServerId) : undefined;
+      if (
+        candidate &&
+        candidate.id !== latest.auxServerId &&
+        candidate.role === 'aux-standby' &&
+        Boolean(candidate.hostKeyFingerprint) &&
+        stateAuxHost !== '' &&
+        candidate.host.trim().toLowerCase() === stateAuxHost
+      ) {
+        failoverServer = candidate;
+      } else {
+        rejectedAuxSwitch = true;
+      }
+    }
+    const previousAuxSni = latest.settings.auxSni;
+    const auxChanged = !rejectedAuxSwitch && currentAuxSni !== previousAuxSni;
+    if (auxChanged || failoverServer) {
+      nextSettings.auxSni = currentAuxSni;
+      cascadeChanged = true;
+    }
+    const nextAuxServerId = failoverServer ? failoverServer.id : latest.auxServerId;
+    if (cascadeChanged && !agentPaused) {
+      const saved = this.store.saveCascade(latest.mainServerId, nextAuxServerId, nextSettings);
+      this.store.updateCascadeStatus(saved.id, latest.status);
+    }
+    if (targetChanged && !agentPaused) {
+      this.store.addEvent('success', 'Авто-замена cover target', `Серверный агент сменил cover target MAIN: ${previousTarget} → ${currentTarget}. Настройки каскада синхронизированы с сервером.`);
+    }
+    const failoverApplied = Boolean(failoverServer) && !agentPaused;
+    if (failoverApplied && failoverServer) {
+      const oldAux = this.store.getServer(latest.auxServerId);
+      if (oldAux && oldAux.id !== failoverServer.id) {
+        this.store.setServerRole(oldAux.id, 'retired');
+        this.store.updateServerStatus(oldAux.id, 'retired');
+      }
+      this.store.setServerRole(failoverServer.id, 'aux');
+      this.store.updateServerStatus(failoverServer.id, 'ready');
+      let snapshotSyncError = '';
+      try {
+        const snapshotRaw = await this.secrets.get(`${DEPLOY_SECRET_PREFIX}${latest.id}`);
+        if (snapshotRaw) {
+          const snapshot = JSON.parse(snapshotRaw) as DeploymentSecrets;
+          if (snapshot.schema === 1 && snapshot.cascadeId === latest.id && snapshot.mainServerId === main.id && snapshot.auxServerId === latest.auxServerId) {
+            const oldStage = snapshot.auxStage;
+            snapshot.auxServerId = failoverServer.id;
+            snapshot.auxStage = {
+              status: 'ready',
+              version: oldStage?.version ?? XRAY_VERSION,
+              host: failoverServer.host,
+              port: latest.settings.auxPort,
+              sni: currentAuxSni,
+              startedAt: oldStage?.startedAt ?? Date.now(),
+              finishedAt: Date.now(),
+              message: `AUX переключён серверным агентом MAIN на ${failoverServer.host}; SNI ${currentAuxSni}.`
+            };
+            if (snapshot.deployInfo) {
+              snapshot.deployInfo = {
+                ...snapshot.deployInfo,
+                auxHost: failoverServer.host,
+                auxPort: latest.settings.auxPort
+              };
+            }
+            if (snapshot.stage3) {
+              snapshot.stage3 = { ...snapshot.stage3, auxHost: failoverServer.host };
+            }
+            await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${latest.id}`);
+          }
+        }
+      } catch (error) {
+        snapshotSyncError = safeError(error);
+        this.store.addEvent('warning', 'Авто-замена AUX', `Серверный агент переключил AUX на ${failoverServer.host}, но не удалось обновить защищённый снапшот: ${snapshotSyncError}`);
+      }
+      this.store.addEvent('success', 'Авто-замена AUX', `Серверный агент MAIN переключил AUX: ${oldAux?.host ?? latest.auxServerId} → ${failoverServer.host} (SNI ${currentAuxSni}). Клиентские ключи, UUID, shortId и ссылки не изменены; настройки каскада${snapshotSyncError ? '' : ' и защищённый снапшот'} синхронизированы.`);
+      await this.refreshCoverPoolAfterAuxChange(failoverServer.id).catch(() => false);
+    } else if (auxChanged && !agentPaused) {
+      try {
+        const snapshotRaw = await this.secrets.get(`${DEPLOY_SECRET_PREFIX}${latest.id}`);
+        if (snapshotRaw) {
+          const snapshot = JSON.parse(snapshotRaw) as DeploymentSecrets;
+          if (snapshot.schema === 1 && snapshot.cascadeId === latest.id && snapshot.mainServerId === main.id && snapshot.auxServerId === latest.auxServerId) {
+            if (snapshot.auxStage?.status === 'ready' && snapshot.auxStage.sni !== currentAuxSni) {
+              snapshot.auxStage = {
+                ...snapshot.auxStage,
+                sni: currentAuxSni,
+                message: `AUX готов; SNI изменён серверным агентом MAIN на ${currentAuxSni}.`
+              };
+              await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${latest.id}`);
+            }
+          }
+        }
+      } catch (error) {
+        this.store.addEvent('warning', 'Авто-замена SNI AUX', `Агент сменил SNI AUX (${previousAuxSni} → ${currentAuxSni}), но не удалось обновить защищённый снапшот: ${safeError(error)}`);
+      }
+      this.store.addEvent('success', 'Авто-замена SNI AUX', `Серверный агент сменил SNI AUX: ${previousAuxSni} → ${currentAuxSni}. Настройки каскада синхронизированы с сервером.`);
+    }
+    const status: CoverAutoStatus = { installed, active, agentVersion, originalTarget, currentTarget, originalAuxSni, currentAuxSni, events: events.reverse() };
     const appSettings = this.store.getSettings();
-    if (installed && appSettings.serverSideCoverAuto && agentVersion < COVER_AUTO_AGENT_VERSION && !this.agentUpdating.has(cascade.id)) {
+    if (installed && !agentPaused && appSettings.serverSideCoverAuto && agentVersion < COVER_AUTO_AGENT_VERSION && !this.agentUpdating.has(cascade.id)) {
       const lastAttempt = this.agentUpdateAttempt.get(cascade.id) ?? 0;
       if (Date.now() - lastAttempt > 5 * 60_000) {
         this.agentUpdateAttempt.set(cascade.id, Date.now());
         this.agentUpdating.add(cascade.id);
         try {
           this.store.addEvent('info', 'Авто-обновление агента', `Обновляю серверный агент ${agentVersion || 'без версии'} → ${COVER_AUTO_AGENT_VERSION}.`);
-          return await this.installCoverAutoAgent(appSettings.monitorIntervalSec, currentTarget);
+          return await this.installCoverAutoAgent(appSettings.monitorIntervalSec, currentTarget, { originalTarget, originalAuxSni, currentAuxSni });
         } catch (error) {
           this.store.addEvent('warning', 'Авто-обновление агента', `Не удалось обновить агент: ${safeError(error)}`);
         } finally {
@@ -2538,20 +3714,18 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
     await this.ssh.exec(main.id, buildCoverAutoEventScript(event), 10000).catch(() => undefined);
   }
 
-  /** Pause the systemd watchdog while a manual test is running. */
+  /** Pause the systemd watchdog while a manual test or deployment operation is running. */
   async pauseCoverAutoAgent(): Promise<boolean> {
     const cascade = this.store.getCascade();
     if (!cascade) return false;
     const main = this.store.getServer(cascade.mainServerId);
     if (!main) return false;
-    const script = `set +e
-if [[ -f /etc/systemd/system/cascade-cover-auto.service ]]; then
-  systemctl stop cascade-cover-auto.service && echo CASCADE_AGENT_PAUSED=1
-else
-  echo CASCADE_AGENT_ABSENT=1
-fi`;
-    const result = await this.ssh.execScript(main.id, script, 15000, { allowNonZeroExit: true }).catch(() => ({ stdout: '', stderr: '', code: 1 }));
-    return result.stdout.includes('CASCADE_AGENT_PAUSED=1');
+    try {
+      await this.acquireCoverAutoPause(main.id);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async resumeCoverAutoAgent(): Promise<void> {
@@ -2559,9 +3733,53 @@ fi`;
     if (!cascade) return;
     const main = this.store.getServer(cascade.mainServerId);
     if (!main) return;
-    await this.ssh.exec(main.id, 'systemctl start cascade-cover-auto.service 2>/dev/null || true', 15000).catch(() => undefined);
+    await this.releaseCoverAutoPause(main.id);
   }
 
+  /**
+   * Stop cascade-cover-auto.service before mutating MAIN. Nested callers share
+   * one stop/resume pair through a ref-counted map so concurrent operations
+   * (for example replaceAuxServer → deployStage3) cannot restart the agent in
+   * the middle of a mutation.
+   */
+  private async acquireCoverAutoPause(mainId: string): Promise<void> {
+    const existing = this.coverAutoPause.get(mainId);
+    if (existing) {
+      existing.depth += 1;
+      return;
+    }
+    const script = `set +e
+if [[ -f /etc/systemd/system/cascade-cover-auto.service ]]; then
+  if systemctl stop cascade-cover-auto.service; then
+    echo CASCADE_AGENT_PAUSED=1
+  else
+    echo CASCADE_AGENT_STOP_FAILED=1
+  fi
+else
+  echo CASCADE_AGENT_ABSENT=1
+fi`;
+    const result = await this.ssh.execScript(mainId, script, 15000, { allowNonZeroExit: true });
+    if (result.stdout.includes('CASCADE_AGENT_PAUSED=1')) {
+      this.coverAutoPause.set(mainId, { depth: 1, servicePresent: true });
+      return;
+    }
+    if (result.stdout.includes('CASCADE_AGENT_ABSENT=1')) {
+      this.coverAutoPause.set(mainId, { depth: 1, servicePresent: false });
+      return;
+    }
+    throw new Error(`Не удалось приостановить серверный агент cover target на MAIN перед изменениями: ${safeError(result.stderr || result.stdout || 'systemctl stop не подтверждён')}`);
+  }
+
+  private async releaseCoverAutoPause(mainId: string): Promise<void> {
+    const existing = this.coverAutoPause.get(mainId);
+    if (existing) {
+      existing.depth -= 1;
+      if (existing.depth > 0) return;
+      this.coverAutoPause.delete(mainId);
+      if (!existing.servicePresent) return;
+    }
+    await this.ssh.exec(mainId, 'systemctl start cascade-cover-auto.service 2>/dev/null || true', 15000).catch(() => undefined);
+  }
   private async applyClientInboundSni(
     main: ServerRecord,
     panelPort: number,
@@ -2590,7 +3808,7 @@ fi`;
       try {
         const currentSni = readManagedInboundSni(current);
         if (currentSni !== nextSni && currentSni !== previousSni) {
-          throw new Error(`В клиентском inbound MAIN обнаружен неожиданный SNI (${currentSni || 'не определён'}). Он не будет перезаписан автоматически.`);
+          throwError(`В клиентском inbound MAIN обнаружен неожиданный SNI (${currentSni || 'не определён'}). Он не будет перезаписан автоматически.`);
         }
         assertManagedInboundCompatible(current as Record<string, unknown>, {
           port: snapshot.mainStage?.clientPort ?? current.port ?? 443,
@@ -2613,7 +3831,7 @@ fi`;
 
         const verifiedList = await api.listInbounds();
         const verified = verifiedList.find((item) => Number(item.id) === inboundId);
-        if (!verified) throw new Error('После изменения SNI клиентский inbound MAIN пропал из списка 3x-ui.');
+        if (!verified) throwError('После изменения SNI клиентский inbound MAIN пропал из списка 3x-ui.');
         assertManagedInboundCompatible(verified as Record<string, unknown>, {
           port: snapshot.mainStage?.clientPort ?? verified.port ?? 443,
           uuid: snapshot.clientUuid,
@@ -2629,7 +3847,7 @@ fi`;
             await api.restartXray();
             const rollbackList = await api.listInbounds();
             const rolledBack = rollbackList.find((item) => Number(item.id) === inboundId);
-            if (!rolledBack) throw new Error('inbound не найден после отката');
+            if (!rolledBack) throwError('inbound не найден после отката');
             assertManagedInboundCompatible(rolledBack as Record<string, unknown>, {
               port: snapshot.mainStage?.clientPort ?? rolledBack.port ?? 443,
               uuid: snapshot.clientUuid,
@@ -2646,13 +3864,12 @@ fi`;
       }
     });
   }
-
   private async applyAuxInboundSni(aux: ServerRecord, port: number, previousSni: string, nextSni: string): Promise<Record<string, unknown>> {
     const currentText = (await this.ssh.exec(aux.id, 'cat /usr/local/etc/xray/config.json', 15000)).stdout;
     let originalConfig: Record<string, unknown>;
     try {
       const parsed: unknown = JSON.parse(currentText);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('Конфиг не является JSON-объектом.');
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throwError('Конфиг не является JSON-объектом.');
       originalConfig = parsed as Record<string, unknown>;
     } catch (error) {
       throw new Error(`Не удалось прочитать текущий Xray-конфиг AUX; SNI не изменён. ${safeError(error)}`);
@@ -2671,7 +3888,7 @@ fi`;
       await this.verifyAux(aux, port);
       const verifiedText = (await this.ssh.exec(aux.id, 'cat /usr/local/etc/xray/config.json', 15000)).stdout;
       const verifiedConfig = JSON.parse(verifiedText) as Record<string, unknown>;
-      if (readAuxInboundSni(verifiedConfig) !== nextSni) throw new Error('Xray AUX не сохранил новое значение SNI.');
+      if (readAuxInboundSni(verifiedConfig) !== nextSni) throwError('Xray AUX не сохранил новое значение SNI.');
       return originalConfig;
     } catch (error) {
       try {
@@ -2679,7 +3896,7 @@ fi`;
         await this.verifyAux(aux, port);
         const rolledBackText = (await this.ssh.exec(aux.id, 'cat /usr/local/etc/xray/config.json', 15000)).stdout;
         if (readAuxInboundSni(JSON.parse(rolledBackText) as Record<string, unknown>) !== previousSni) {
-          throw new Error('после отката в конфиге остался другой SNI');
+          throwError('после отката в конфиге остался другой SNI');
         }
       } catch (rollbackError) {
         throw new Error(`Изменение SNI AUX не подтверждено (${safeError(error)}); автоматический откат тоже не подтверждён (${safeError(rollbackError)}).`);
@@ -2700,7 +3917,6 @@ fi`;
     const restored = JSON.parse(restoredText) as Record<string, unknown>;
     if (readAuxInboundSni(restored) !== expectedSni) throw new Error('после отката в конфиге AUX осталось другое значение SNI');
   }
-
   private async applyMainAuxOutboundSni(
     main: ServerRecord,
     aux: ServerRecord,
@@ -2728,7 +3944,7 @@ fi`;
         const currentSni = readAuxOutboundSni(templateResponse.template);
         if (currentSni !== nextSni) {
           if (currentSni !== previousSni) {
-            throw new Error(`В шаблоне MAIN обнаружен неожиданный SNI outbound aux (${currentSni || 'не определён'}). Он не будет перезаписан автоматически.`);
+            throwError(`В шаблоне MAIN обнаружен неожиданный SNI outbound aux (${currentSni || 'не определён'}). Он не будет перезаписан автоматически.`);
           }
           const updated = replaceAuxOutboundSni(templateResponse.template, nextSni);
           await api.updateXrayTemplate(updated, templateResponse.outboundTestUrl);
@@ -2756,10 +3972,157 @@ fi`;
     });
   }
 
+  /**
+   * Switch only the managed AUX outbound on MAIN to another AUX address,
+   * preserving keys, SNI and all unrelated template sections. The change is
+   * rolled back in 3x-ui when the assembled config or MAIN → AUX TLS probe fails.
+   */
+  private async applyMainAuxOutboundHost(
+    main: ServerRecord,
+    oldAux: ServerRecord,
+    newAux: ServerRecord,
+    panelPort: number,
+    snapshot: DeploymentSecrets,
+    settings: CascadeRecord['settings']
+  ): Promise<void> {
+    if (!Number.isInteger(panelPort) || panelPort < 1 || panelPort > 65535) {
+      throw new MainOutboundSwitchError('Не удалось определить порт панели MAIN для переключения outbound aux.', true);
+    }
+    const expectedOld = {
+      host: oldAux.host,
+      port: settings.auxPort,
+      uuid: snapshot.auxUuid,
+      publicKey: snapshot.auxPublicKey,
+      shortId: snapshot.auxShortId,
+      sni: settings.auxSni
+    };
+    const expectedNew = { ...expectedOld, host: newAux.host };
+    await this.ssh.withLocalForward(main.id, panelPort, async (origin) => {
+      const api = new PanelApiClient(origin, snapshot.panelWebBasePath, snapshot.panelUsername, snapshot.panelPassword);
+      await api.login();
+      const templateResponse = await api.getXrayTemplate();
+      const originalTemplate = structuredClone(templateResponse.template);
+      let updateAttempted = false;
+      try {
+        verifyMainAuxOutbound(originalTemplate, expectedOld);
+        const updated = mergeMainAuxOutbound(originalTemplate, buildAuxOutbound(expectedNew));
+        verifyMainAuxOutbound(updated, expectedNew);
+        updateAttempted = true;
+        await api.updateXrayTemplate(updated, templateResponse.outboundTestUrl);
+        await api.restartXray();
+        const assembled = await api.getAssembledConfig();
+        verifyMainAuxOutbound(assembled, expectedNew);
+        await this.verifyMainToAux(main, newAux, settings.auxPort, settings.auxSni);
+      } catch (error) {
+        if (!updateAttempted) throw new MainOutboundSwitchError(safeError(error), true);
+        try {
+          await api.updateXrayTemplate(originalTemplate, templateResponse.outboundTestUrl);
+          await api.restartXray();
+          const restored = await api.getAssembledConfig();
+          verifyMainAuxOutbound(restored, expectedOld);
+        } catch (rollbackError) {
+          throw new MainOutboundSwitchError(
+            `Переключение outbound aux MAIN не подтверждено (${safeError(error)}); автоматический откат шаблона не подтверждён (${safeError(rollbackError)}).`,
+            false
+          );
+        }
+        throw new MainOutboundSwitchError(safeError(error), true);
+      }
+    });
+  }
+
   private async verifyMainToAux(main: ServerRecord, aux: ServerRecord, port: number, sni: string): Promise<void> {
     const host = aux.host.includes(':') && isIP(aux.host) === 6 ? `[${aux.host}]` : aux.host;
     const { stdout, stderr } = await this.ssh.exec(main.id, `timeout 15 openssl s_client -connect ${shellQuote(`${host}:${port}`)} -servername ${shellQuote(sni)} -tls1_3 -alpn h2 </dev/null 2>&1 || true`, 20000);
     assertTls13H2(stdout + stderr, sni);
+  }
+
+  /**
+   * Read-only data-path verification MAIN → AUX. A temporary Xray client on
+   * MAIN connects directly to the candidate AUX Reality inbound using the AUX
+   * UUID, public key, shortId and SNI from the secure snapshot, then fetches
+   * the observed egress IP and requires it to equal AUX's own external IPv4.
+   */
+  private async verifyAuxDirectDataPath(
+    main: ServerRecord,
+    aux: ServerRecord,
+    settings: CascadeRecord['settings'],
+    snapshot: DeploymentSecrets,
+    options: { expectedEgressIp?: string; verifyTls?: boolean } = {}
+  ): Promise<{ auxEgressIp: string; clientChainIp: string }> {
+    if (options.verifyTls !== false) {
+      await this.verifyMainToAux(main, aux, settings.auxPort, settings.auxSni);
+    }
+    let auxEgressIp = options.expectedEgressIp;
+    if (!auxEgressIp) {
+      const auxIpResult = await this.ssh.exec(aux.id, 'curl -4 -fsS --max-time 20 https://api.ipify.org', 25000);
+      auxEgressIp = auxIpResult.stdout.trim();
+      if (!isIpv4Address(auxEgressIp)) {
+        throw new Error(`AUX не вернул корректный внешний IPv4 через api.ipify.org: ${auxEgressIp.slice(0, 120) || 'пусто'}`);
+      }
+    }
+    const e2eResult = await this.ssh.execScript(
+      main.id,
+      buildAuxDirectE2eScript({
+        auxHost: aux.host,
+        auxPort: settings.auxPort,
+        auxUuid: snapshot.auxUuid,
+        auxPublicKey: snapshot.auxPublicKey,
+        auxShortId: snapshot.auxShortId,
+        auxSni: settings.auxSni
+      }),
+      60000,
+      { allowNonZeroExit: true }
+    );
+    if (e2eResult.code !== 0 || !e2eResult.stdout.includes('CASCADE_AUX_E2E_OK=1')) {
+      throw new Error(formatAuxScriptFailure('Проверка реального прохода данных MAIN → AUX не пройдена.', e2eResult));
+    }
+    const clientChainIp = e2eResult.stdout.match(/^CASCADE_AUX_E2E_CLIENT_IP=([0-9.]+)$/m)?.[1] ?? '';
+    if (!isIpv4Address(clientChainIp)) {
+      throw new Error('Проверка реального прохода данных MAIN → AUX не вернула корректный IPv4.');
+    }
+    if (clientChainIp !== auxEgressIp) {
+      throw new Error(`Данные MAIN → AUX идут не через новый AUX: Reality-клиент получил ${clientChainIp}, прямой выход AUX — ${auxEgressIp}.`);
+    }
+    return { auxEgressIp, clientChainIp };
+  }
+
+  /** Read-only detection of the currently installed Xray version on AUX. */
+  private async readInstalledAuxXrayVersion(server: ServerRecord): Promise<string | null> {
+    const { stdout } = await this.ssh.exec(server.id, `set +e
+xray_bin="$(command -v xray 2>/dev/null || true)"
+if [ -z "$xray_bin" ] && [ -x /usr/local/bin/xray ]; then xray_bin=/usr/local/bin/xray; fi
+if [ -z "$xray_bin" ]; then printf 'INSTALLED_XRAY_VERSION=none\\n'; exit 0; fi
+version_output="$("$xray_bin" version 2>/dev/null || true)"
+version="$(printf '%s\\n' "$version_output" | head -n 1 | grep -Eo 'v?[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 1 | sed 's/^v//' || true)"
+printf 'INSTALLED_XRAY_VERSION=%s\\n' "\${version:-unknown}"`, 15000);
+    const value = stdout.match(/^INSTALLED_XRAY_VERSION=([^\r\n]+)/m)?.[1]?.trim();
+    if (!value || value === 'none') return null;
+    if (value === 'unknown') throw new Error('Не удалось определить версию установленного Xray.');
+    return value;
+  }
+
+  /** Read-only TCP/ICMP reachability probe from MAIN to the candidate AUX. */
+  private async probeMainToAuxNetwork(
+    main: ServerRecord,
+    aux: ServerRecord,
+    port: number
+  ): Promise<{ tcp: boolean; icmp: boolean }> {
+    const host = aux.host.trim().replace(/[^a-zA-Z0-9.:-]/g, '');
+    if (!host) throw new Error('Некорректный адрес нового AUX для сетевой проверки.');
+    const script = `set +e
+host=${shellQuote(host)}
+port=${port}
+tcp_ok=0
+if timeout 8 bash -c "exec 3<>/dev/tcp/$host/$port" 2>/dev/null; then tcp_ok=1; fi
+icmp_ok=0
+if ping -c 2 -W 3 "$host" >/dev/null 2>&1; then icmp_ok=1; fi
+printf 'AUX_NET_TCP=%s\\nAUX_NET_ICMP=%s\\n' "$tcp_ok" "$icmp_ok"`;
+    const { stdout } = await this.ssh.exec(main.id, script, 20000);
+    return {
+      tcp: /^AUX_NET_TCP=1$/m.test(stdout),
+      icmp: /^AUX_NET_ICMP=1$/m.test(stdout)
+    };
   }
 
   private async assertMainStagePortsClosed(main: ServerRecord, clientPort: number, panelPort: number, panelPublic = false): Promise<void> {
@@ -2819,6 +4182,48 @@ echo MAIN_STAGE_ISOLATION_OK`, 20000);
   }
 
   /**
+   * Read-only check that a previously ready cascade is still in a consistent
+   * working state after an unconfirmed Stage 3 rollback. Unlike the Stage 2
+   * baseline it expects the client inbound/listener/firewall to be active and
+   * accepts both legacy RAW and current TCP transport.
+   */
+  private async verifyReadyBaseline(
+    main: ServerRecord,
+    clientPort: number,
+    clientSni: string,
+    panelPort: number,
+    expectedAux: { host: string; port: number; uuid: string; publicKey: string; shortId: string; sni: string },
+    snapshot: DeploymentSecrets
+  ): Promise<void> {
+    const panelPublic = snapshot.panelPublic !== undefined;
+    const firewall = await this.ssh.exec(main.id, buildMainClientFirewallVerificationScript(clientPort), 15000);
+    if (!firewall.stdout.includes('CASCADE_MAIN_CLIENT_FIREWALL_OK=1')) {
+      throw new Error('Firewall MAIN не подтвердил публичный TCP-порт клиента.');
+    }
+    await this.verifyMainClientListener(main, clientPort);
+    let subscriptionPort = 0;
+    await this.ssh.withLocalForward(main.id, panelPort, async (origin) => {
+      const api = new PanelApiClient(origin, snapshot.panelWebBasePath, snapshot.panelUsername, snapshot.panelPassword);
+      await api.login();
+      const panelSettings = await api.getPanelSettings();
+      if (panelSettings.subEnable !== false) throw new Error('Сервер подписок 3x-ui включён; готовое состояние MAIN не подтверждено.');
+      subscriptionPort = Number(panelSettings.subPort ?? 0);
+      const inbounds = await api.listInbounds();
+      const managed = inbounds.find((item) => item.remark === 'Cascade VPN Manager');
+      if (!managed) throw new Error('Управляемый inbound MAIN не найден.');
+      if (managed.enable !== true) throw new Error('Управляемый inbound MAIN выключен; ранее готовое состояние не подтверждено.');
+      const targetHost = readValidatedManagedInboundTarget(managed);
+      assertManagedInboundIdentityCompatible(managed as Record<string, unknown>, {
+        port: clientPort, uuid: snapshot.clientUuid, privateKey: snapshot.clientPrivateKey,
+        shortId: snapshot.clientShortId, sni: clientSni,
+        targetHost, enabled: true
+      });
+      verifyMainAuxOutbound(await api.getAssembledConfig(), expectedAux);
+    });
+    await this.verifyMainPanelPrivate(main, panelPort, subscriptionPort, panelPublic);
+  }
+
+  /**
    * Read-only check that MAIN still matches the Stage 2 baseline. Used to
    * recover from a legacy unconfirmed rollback without touching the servers.
    */
@@ -2839,9 +4244,11 @@ echo MAIN_STAGE_ISOLATION_OK`, 20000);
       const inbounds = await api.listInbounds();
       const managed = inbounds.find((item) => item.remark === 'Cascade VPN Manager');
       if (!managed) throw new Error('Управляемый inbound MAIN не найден.');
+      const targetHost = readValidatedManagedInboundTarget(managed);
       assertManagedInboundIdentityCompatible(managed as Record<string, unknown>, {
         port: clientPort, uuid: snapshot.clientUuid, privateKey: snapshot.clientPrivateKey,
-        shortId: snapshot.clientShortId, sni: clientSni, enabled: false
+        shortId: snapshot.clientShortId, sni: clientSni,
+        targetHost, enabled: false
       });
       verifyMainAuxOutbound(await api.getAssembledConfig(), expectedAux);
     });
@@ -2854,21 +4261,35 @@ echo MAIN_STAGE_ISOLATION_OK`, 20000);
     if (auxCheck.code !== 0) throw new Error('Firewall AUX не подтверждает ограничение VPN-порта адресом MAIN.');
   }
 
-  private async rebootIfRequired(server: ServerRecord): Promise<void> {
+  private async rebootIfRequired(server: ServerRecord, pollMs = 5000, timeoutMs = 5 * 60 * 1000): Promise<void> {
     const check = await this.ssh.exec(server.id, 'test -f /var/run/reboot-required && echo REBOOT=yes || echo REBOOT=no', 12000);
     if (!check.stdout.includes('REBOOT=yes')) return;
+    const before = await this.ssh.exec(server.id, 'cat /proc/sys/kernel/random/boot_id', 12000);
+    const previousBootId = before.stdout.trim().split(/\s+/)[0] ?? '';
+    if (!previousBootId) {
+      throw new Error(`Не удалось определить boot_id ${server.role.toUpperCase()} перед перезагрузкой; перезагрузка не запущена.`);
+    }
     this.emit(`reboot-${server.role}`, 'warning', `Перезагружаю ${server.role.toUpperCase()} после обновлений. Второй сервер пока не трогаю.`);
     await this.ssh.exec(server.id, `nohup bash -c 'sleep 2; systemctl reboot' >/dev/null 2>&1 &`, 10000);
-    const deadline = Date.now() + 5 * 60 * 1000;
+    const deadline = Date.now() + timeoutMs;
+    // An SSH connection attempt can still succeed while shutdown is in
+    // progress. Do not continue deployment until the kernel boot_id changes,
+    // otherwise the next long-running script may be cut off by the reboot.
     while (Date.now() < deadline) {
-      await delay(5000);
-      const status = await this.ssh.testConnection(server.id);
-      if (status.ok) {
-        this.emit(`reboot-${server.role}`, 'success', `${server.role.toUpperCase()} снова доступен по SSH после перезагрузки.`);
-        return;
+      await delay(pollMs);
+      try {
+        const current = await this.ssh.exec(server.id, 'cat /proc/sys/kernel/random/boot_id', 10000);
+        const currentBootId = current.stdout.trim().split(/\s+/)[0] ?? '';
+        if (currentBootId && currentBootId !== previousBootId) {
+          this.store.updateServerStatus(server.id, 'ready');
+          this.emit(`reboot-${server.role}`, 'success', `${server.role.toUpperCase()} снова доступен по SSH после перезагрузки.`);
+          return;
+        }
+      } catch {
+        // The server is shutting down or booting; keep waiting for a new boot_id.
       }
     }
-    throw new Error(`${server.role.toUpperCase()} не вернулся по SSH в течение 5 минут после перезагрузки. Проверьте консоль провайдера.`);
+    throw new Error(`${server.role.toUpperCase()} не вернулся по SSH с новым boot_id в течение ${Math.round(timeoutMs / 1000)} с после перезагрузки. Проверьте консоль провайдера.`);
   }
 
   private async resolvePeerIp(main: ServerRecord, aux: ServerRecord): Promise<string> {
@@ -2940,10 +4361,19 @@ function readManagedInboundSni(inbound: PanelInbound): string {
   return names[0] ?? target;
 }
 
-function readManagedInboundTarget(inbound: PanelInbound): string {
+function readManagedInboundTarget(inbound: PanelInbound | Record<string, unknown>): string {
   const stream = recordValue(inbound.streamSettings);
   const reality = recordValue(stream.realitySettings);
   return String(reality.target ?? reality.dest ?? '').replace(/:443$/, '');
+}
+
+function readValidatedManagedInboundTarget(inbound: PanelInbound | Record<string, unknown>): string {
+  const raw = readManagedInboundTarget(inbound).trim().toLowerCase();
+  const parsed = sniHostnameSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new Error(`Управляемый inbound MAIN содержит некорректный Reality cover target (${raw.slice(0, 120) || 'не задан'}). Автоматическое изменение остановлено.`);
+  }
+  return parsed.data;
 }
 
 function readAuxInboundSni(config: Record<string, unknown>): string {
@@ -2997,7 +4427,8 @@ function formatAuxScriptFailure(
     `Код завершения: ${result.code ?? 'не получен'}`,
     stderr ? `stderr:\n${stderr}` : '',
     stdout ? `stdout:\n${stdout}` : '',
-    !stderr && !stdout ? 'Удалённая команда не вернула диагностический вывод.' : ''
+    !stderr && !stdout ? 'Удалённая команда не вернула диагностический вывод.' : '',
+    result.code === null ? 'SSH-соединение прервано до получения кода завершения (возможно, сервер перезагрузился).' : ''
   ].filter(Boolean).join('\n\n');
 }
 
@@ -3010,6 +4441,10 @@ function delay(ms: number): Promise<void> { return new Promise((resolve) => setT
 /** Client-facing address: the public DNS name when configured, otherwise the SSH host. */
 function clientHost(main: ServerRecord): string {
   return main.publicHost?.trim() || main.host;
+}
+
+function throwError(message: string): never {
+  throw new Error(message);
 }
 
 function safeError(error: unknown): string {

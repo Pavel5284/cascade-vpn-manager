@@ -98,6 +98,27 @@ export interface PreflightReport {
   xuiInstalled?: boolean;
 }
 
+export interface AuxPrecheckCheck {
+  key: string;
+  label: string;
+  ok: boolean | 'warning';
+  value: string;
+  detail?: string;
+}
+
+export interface AuxPrecheckReport {
+  serverId: string;
+  serverLabel: string;
+  host: string;
+  ok: boolean;
+  checkedAt: number;
+  checks: AuxPrecheckCheck[];
+  /** True when the new AUX already had a live Xray listener and data flow was verified now. */
+  dataPathChecked: boolean;
+  egressIp?: string;
+  message: string;
+}
+
 export interface PingResult {
   target: string;
   kind: 'icmp' | 'tcp' | 'ssh' | 'reality-handshake' | 'client-e2e';
@@ -169,6 +190,8 @@ export interface AppSettings {
   monitoringEnabled: boolean;
   /** Automatically replace an unreachable Reality cover target with a working candidate. */
   autoCoverTarget?: boolean;
+  /** If AUX SNI recovery fails, automatically replace the active AUX with a confirmed standby server. */
+  autoFailoverAux?: boolean;
   /** The replacement is performed by a systemd agent on MAIN, not by the desktop app. */
   serverSideCoverAuto?: boolean;
   startMinimized: boolean;
@@ -394,6 +417,9 @@ export interface LinkThroughputReport {
   checkedAt: number;
 }
 
+/** Which part of the cascade an agent event belongs to. Older agent logs omit scope; infer from reason. */
+export type CoverAutoEventScope = 'main' | 'aux' | 'vpn';
+
 export interface CoverAutoEvent {
   ts: number;
   action: 'switch' | 'result' | 'rollback' | 'skip' | 'vpn_up' | 'vpn_down';
@@ -401,6 +427,9 @@ export interface CoverAutoEvent {
   to: string;
   ok: boolean | null;
   reason: string;
+  scope: CoverAutoEventScope;
+  /** Present for rows loaded from the server log when old entries had no scope. */
+  inferredScope?: boolean;
 }
 
 export interface CoverAutoStatus {
@@ -409,6 +438,9 @@ export interface CoverAutoStatus {
   agentVersion: number;
   originalTarget: string;
   currentTarget: string;
+  /** SNI of the MAIN → AUX link as originally configured and as currently applied on the servers. */
+  originalAuxSni: string;
+  currentAuxSni: string;
   events: CoverAutoEvent[];
 }
 
@@ -455,14 +487,18 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   monitorIntervalSec: 60,
   monitoringEnabled: false,
   autoCoverTarget: false,
+  autoFailoverAux: false,
   serverSideCoverAuto: false,
   startMinimized: false,
   autoStart: false,
 };
 
-export const COVER_TARGET_CANDIDATES = ['timeweb.com', 'yandex.ru', 'wildberries.ru', '2gis.ru'];
+export const COVER_TARGET_CANDIDATES = ['yandex.ru', 'wildberries.ru', '2gis.ru', 'timeweb.com'];
 
-/** Custom pool wins; timeweb.com and the current client SNI are always pinned. */
+/**
+ * Custom pool wins; the current client SNI stays in the pool and timeweb.com
+ * is always the very last fallback candidate after the rest of the pool.
+ */
 export function resolveCoverTargetCandidates(
   settings: Pick<CascadeSettings, 'coverTargetCandidates'> & { clientSni?: string },
 ): string[] {
@@ -470,8 +506,7 @@ export function resolveCoverTargetCandidates(
     .map((value) => value.trim().toLowerCase())
     .filter(Boolean);
   const base = custom.length ? custom : COVER_TARGET_CANDIDATES;
-  const pinned = [settings.clientSni?.trim().toLowerCase(), 'timeweb.com'].filter((value): value is string =>
-    Boolean(value),
-  );
-  return [...new Set([...pinned, ...base])];
+  const clientSni = settings.clientSni?.trim().toLowerCase();
+  const ordered = [...new Set([...base, ...(clientSni ? [clientSni] : []), 'timeweb.com'])];
+  return [...ordered.filter((value) => value !== 'timeweb.com'), 'timeweb.com'];
 }

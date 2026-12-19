@@ -1,6 +1,7 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Box,
+  Button,
   Grid,
   Paper,
   Stack,
@@ -12,8 +13,9 @@ import {
   TableRow,
   Typography,
 } from '@mui/material';
-import { Activity, CheckCircle2, CircleX, RefreshCw } from 'lucide-react';
+import { Activity, CheckCircle2, ChevronLeft, ChevronRight, CircleX, RefreshCw } from 'lucide-react';
 import type {
+  CoverAutoEvent,
   CoverAutoStatus,
   LinkThroughputReport,
   ServerHealthReport,
@@ -78,6 +80,12 @@ export function MonitorPage({
   ]
     .sort((a, b) => b.ts - a.ts)
     .slice(0, 250);
+  const mainCoverEvents = (coverAuto?.events ?? []).filter(
+    (event) => event.scope === 'main' && event.action !== 'vpn_up' && event.action !== 'vpn_down',
+  );
+  const auxCoverEvents = (coverAuto?.events ?? []).filter(
+    (event) => event.scope === 'aux' && event.action !== 'vpn_up' && event.action !== 'vpn_down',
+  );
   return (
     <>
       <PageHeading
@@ -432,7 +440,7 @@ export function MonitorPage({
       {coverAuto?.installed && (
         <SectionCard
           title="История замен SNI / cover target"
-          subtitle={`Агент на MAIN · v${coverAuto.agentVersion || '?'} · сейчас ${coverAuto.currentTarget || '—'} · исходный ${coverAuto.originalTarget || '—'} · ${coverAuto.active ? 'активен' : 'остановлен'}`}
+          subtitle={`Агент на MAIN · v${coverAuto.agentVersion || '?'} · ${coverAuto.active ? 'активен' : 'остановлен'} · обновляется автоматически`}
           action={
             <ActionButton
               variant="outlined"
@@ -446,53 +454,28 @@ export function MonitorPage({
           }
           sx={{ mt: 2 }}
         >
-          {coverAuto.events.filter((event) => event.action !== 'vpn_up' && event.action !== 'vpn_down')
-            .length ? (
-            <TableContainer>
-              <Table size="small">
-                <TableHead>
-                  <TableRow>
-                    <TableCell>Время</TableCell>
-                    <TableCell>Было</TableCell>
-                    <TableCell>Стало</TableCell>
-                    <TableCell>Результат</TableCell>
-                    <TableCell>Причина</TableCell>
-                  </TableRow>
-                </TableHead>
-                <TableBody>
-                  {coverAuto.events
-                    .filter((event) => event.action !== 'vpn_up' && event.action !== 'vpn_down')
-                    .map((event, index) => (
-                      <TableRow key={index} hover>
-                        <TableCell>{fmtDate(event.ts)}</TableCell>
-                        <TableCell>{event.from || '—'}</TableCell>
-                        <TableCell>{event.to || '—'}</TableCell>
-                        <TableCell>
-                          {event.action === 'rollback'
-                            ? 'откат'
-                            : event.action === 'switch'
-                              ? 'замена'
-                              : event.action === 'result'
-                                ? event.ok
-                                  ? 'восстановлено'
-                                  : 'не помогло'
-                                : 'пропуск'}
-                        </TableCell>
-                        <TableCell>
-                          <Typography variant="caption" color="text.secondary">
-                            {event.reason}
-                          </Typography>
-                        </TableCell>
-                      </TableRow>
-                    ))}
-                </TableBody>
-              </Table>
-            </TableContainer>
-          ) : (
-            <Typography variant="body2" color="text.secondary">
-              Пока замен не было.
-            </Typography>
-          )}
+          <Stack spacing={3}>
+            <Box>
+              <Typography variant="subtitle2">Cover target на MAIN</Typography>
+              <Typography variant="caption" color="text.secondary" component="div" sx={{ mb: 1 }}>
+                Сейчас: {coverAuto.currentTarget || '—'} · исходный: {coverAuto.originalTarget || '—'}
+              </Typography>
+              <CoverHistoryTable
+                events={mainCoverEvents}
+                empty="Замен cover target на MAIN пока не было."
+              />
+            </Box>
+            <Box>
+              <Typography variant="subtitle2">SNI на AUX (связка MAIN → AUX)</Typography>
+              <Typography variant="caption" color="text.secondary" component="div" sx={{ mb: 1 }}>
+                Сейчас: {coverAuto.currentAuxSni || '—'} · исходный: {coverAuto.originalAuxSni || '—'}
+              </Typography>
+              <CoverHistoryTable
+                events={auxCoverEvents}
+                empty="Замен SNI на AUX пока не было."
+              />
+            </Box>
+          </Stack>
         </SectionCard>
       )}
 
@@ -500,6 +483,104 @@ export function MonitorPage({
         Сквозная E2E-проверка выполняется на MAIN с сохранёнными ключами клиента: она подтверждает
         Reality-аутентификацию и выход через AUX, но не проверяет локальный клиент и сеть пользователя.
       </Notice>
+    </>
+  );
+}
+
+const COVER_HISTORY_PAGE_SIZE = 10;
+
+function CoverHistoryTable({ events, empty }: { events: CoverAutoEvent[]; empty: string }) {
+  const [page, setPage] = useState(0);
+  useEffect(() => {
+    setPage((current) => {
+      const maxPage = Math.max(0, Math.ceil(events.length / COVER_HISTORY_PAGE_SIZE) - 1);
+      return Math.min(current, maxPage);
+    });
+  }, [events.length]);
+  if (!events.length) {
+    return (
+      <Typography variant="body2" color="text.secondary">
+        {empty}
+      </Typography>
+    );
+  }
+  const pageCount = Math.ceil(events.length / COVER_HISTORY_PAGE_SIZE);
+  const safePage = Math.min(page, pageCount - 1);
+  const start = safePage * COVER_HISTORY_PAGE_SIZE;
+  const visibleEvents = events.slice(start, start + COVER_HISTORY_PAGE_SIZE);
+  return (
+    <>
+      <TableContainer>
+        <Table size="small">
+          <TableHead>
+            <TableRow>
+              <TableCell>Время</TableCell>
+              <TableCell>Было</TableCell>
+              <TableCell>Стало</TableCell>
+              <TableCell>Результат</TableCell>
+              <TableCell>Причина</TableCell>
+            </TableRow>
+          </TableHead>
+          <TableBody>
+            {visibleEvents.map((event, index) => (
+              <TableRow key={`${event.ts}-${event.action}-${start + index}`} hover>
+                <TableCell>{fmtDate(event.ts)}</TableCell>
+                <TableCell>{event.from || '—'}</TableCell>
+                <TableCell>{event.to || '—'}</TableCell>
+                <TableCell>
+                  {event.action === 'rollback'
+                    ? 'откат'
+                    : event.action === 'switch'
+                      ? 'замена'
+                      : event.action === 'result'
+                        ? event.ok
+                          ? 'восстановлено'
+                          : 'не помогло'
+                        : 'пропуск'}
+                </TableCell>
+                <TableCell>
+                  <Typography variant="caption" color="text.secondary">
+                    {event.reason}
+                  </Typography>
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      </TableContainer>
+      <Stack
+        direction="row"
+        spacing={1.5}
+        useFlexGap
+        sx={{ alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', mt: 1.5 }}
+      >
+        <Typography variant="caption" color="text.secondary">
+          Показаны {start + 1}–{Math.min(start + COVER_HISTORY_PAGE_SIZE, events.length)} из {events.length}
+          {pageCount > 1 ? ` · страница ${safePage + 1} из ${pageCount}` : ''}
+        </Typography>
+        {pageCount > 1 && (
+          <Stack direction="row" spacing={0.5} sx={{ alignItems: 'center' }}>
+            <Button
+              size="small"
+              variant="text"
+              startIcon={<ChevronLeft size={14} />}
+              disabled={safePage === 0}
+              onClick={() => setPage(safePage - 1)}
+            >
+              Назад
+            </Button>
+            <Button
+              size="small"
+              variant="text"
+              endIcon={<ChevronRight size={14} />}
+              disabled={safePage >= pageCount - 1}
+              onClick={() => setPage(safePage + 1)}
+            >
+              Вперёд
+            </Button>
+          </Stack>
+        )}
+      </Stack>
     </>
   );
 }

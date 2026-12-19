@@ -1,7 +1,7 @@
 import { z } from 'zod';
 
 export const hostnameSchema = z.string().trim().min(1).max(253).refine((value) => {
-  const domain = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))*$/i;
+  const domain = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
   const ipv4 = /^(?:\d{1,3}\.){3}\d{1,3}$/;
   const ipv6 = /^[0-9a-f:]+$/i;
   return domain.test(value) || ipv4.test(value) || (value.includes(':') && ipv6.test(value));
@@ -42,6 +42,7 @@ export const settingsSchema = z.object({
   monitorIntervalSec: z.number().int().min(15).max(600),
   monitoringEnabled: z.boolean(),
   autoCoverTarget: z.boolean().default(false),
+  autoFailoverAux: z.boolean().default(false),
   serverSideCoverAuto: z.boolean().default(false),
   startMinimized: z.boolean(),
   autoStart: z.boolean()

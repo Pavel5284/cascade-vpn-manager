@@ -31,17 +31,25 @@ import {
   buildMainClientFirewallRollbackScript,
   buildMainClientFirewallVerificationScript,
 } from '@main/builders/ufw';
-import { buildMainCascadeE2eScript } from '@main/builders/mainE2e';
+import { buildAuxDirectE2eArgsScript, buildAuxDirectE2eScript, buildMainCascadeE2eScript } from '@main/builders/mainE2e';
 import { expandIpv4Range } from '@main/services/sniScanner';
 import {
   COVER_AUTO_DIR,
   buildCoverAutoAgentScript,
+  buildCoverAutoAuxAccessProbeScript,
+  buildCoverAutoAuxCleanupScript,
+  buildCoverAutoAuxE2eScript,
+  buildCoverAutoAuxHelperScript,
+  buildCoverAutoAuxKeyScript,
+  buildCoverAutoAuxSetupScript,
   buildCoverAutoConfig,
   buildCoverAutoEventScript,
   buildCoverAutoInstallScript,
   buildCoverAutoProbeScripts,
+  buildCoverAutoStatusScript,
   buildCoverPoolBody,
   buildCoverPoolSyncScript,
+  inferCoverAutoEventScope,
 } from '@main/builders/coverAuto';
 import {
   mergeMainTemplate,
@@ -492,6 +500,37 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
     ).toThrow(/порт MAIN/);
   });
 
+  it('builds a temporary Reality client on MAIN for a direct data-path check to the new AUX', () => {
+    const base = {
+      auxHost: '203.0.113.21',
+      auxPort: 8443,
+      auxUuid: '22222222-2222-4222-8222-222222222222',
+      auxPublicKey: 'abcdefghijklmnop1234567890abcd',
+      auxShortId: 'a1b2c3d4',
+      auxSni: 'www.microsoft.com',
+    };
+    const script = buildAuxDirectE2eScript(base);
+    expect(script).toContain('"address": "203.0.113.21"');
+    expect(script).toContain('"port": 8443');
+    expect(script).toContain('"flow": "xtls-rprx-vision"');
+    expect(script).toContain('"network": "raw"');
+    expect(script).toContain('"serverName": "www.microsoft.com"');
+    expect(script).toContain('"password": "abcdefghijklmnop1234567890abcd"');
+    expect(script).toContain('"shortId": "a1b2c3d4"');
+    expect(script).toContain('--socks5-hostname');
+    expect(script).toContain('https://api.ipify.org');
+    expect(script).toContain('CASCADE_AUX_E2E_CLIENT_IP=');
+    expect(script).toContain('CASCADE_AUX_E2E_OK=1');
+    expect(script).toContain('trap cleanup EXIT');
+    expect(script).toContain('rm -rf -- "$workdir"');
+    expect(script).toContain('/usr/local/x-ui/bin/xray-linux-amd64');
+    expect(script).toContain('/usr/local/x-ui/bin/xray-linux-arm64');
+    expect(() => buildAuxDirectE2eScript({ ...base, auxPort: 0 })).toThrow(/порт AUX/);
+    expect(() => buildAuxDirectE2eScript({ ...base, auxUuid: 'bad' })).toThrow(/UUID AUX/);
+    expect(() => buildAuxDirectE2eScript({ ...base, auxSni: 'bad sni' })).toThrow(/SNI/);
+    expect(() => buildAuxDirectE2eScript({ ...base, auxHost: 'bad host; rm -rf /' })).toThrow(/адрес AUX/);
+  });
+
   it('expands only small IPv4 ranges for the local SNI scanner', () => {
     expect(expandIpv4Range('45.90.34.51').hosts).toEqual(['45.90.34.51']);
     expect(expandIpv4Range('45.90.34.0/24').hosts).toHaveLength(256);
@@ -500,17 +539,17 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
     expect(() => expandIpv4Range('999.1.1.1')).toThrow(/IPv4/);
   });
 
-  it('keeps timeweb.com and the client SNI in a custom cover-target pool', () => {
+  it('keeps timeweb.com as the last fallback and preserves the client SNI in a custom pool', () => {
     expect(
       resolveCoverTargetCandidates({
         clientSni: 'vpn.example.com',
-        coverTargetCandidates: ['edge.example.com', 'backup.example.com'],
+        coverTargetCandidates: ['edge.example.com', 'timeweb.com', 'backup.example.com'],
       }),
-    ).toEqual(['vpn.example.com', 'timeweb.com', 'edge.example.com', 'backup.example.com']);
-    expect(resolveCoverTargetCandidates({ clientSni: 'vpn.example.com' })).toEqual(
-      expect.arrayContaining(['timeweb.com', 'yandex.ru', 'wildberries.ru', '2gis.ru']),
-    );
-    expect(resolveCoverTargetCandidates({ clientSni: 'vpn.example.com' })).not.toContain('mail.ru');
+    ).toEqual(['edge.example.com', 'backup.example.com', 'vpn.example.com', 'timeweb.com']);
+    const builtIn = resolveCoverTargetCandidates({ clientSni: 'vpn.example.com' });
+    expect(builtIn).toEqual(expect.arrayContaining(['timeweb.com', 'yandex.ru', 'wildberries.ru', '2gis.ru']));
+    expect(builtIn[builtIn.length - 1]).toBe('timeweb.com');
+    expect(builtIn).not.toContain('mail.ru');
   });
 
   it('builds AUX firewall steps for MAIN replacement without exposing extra sources', () => {
@@ -537,11 +576,24 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
       originalTarget: 'timeweb.com',
       currentTarget: 'www.microsoft.com',
       auxHost: '138.249.0.38',
+      auxPort: 443,
+      auxSshPort: 2222,
+      auxSshUser: 'root',
+      originalAuxSni: 'timeweb.com',
+      currentAuxSni: 'polsvetsnab.ru',
       candidates: ['yandex.ru', 'www.microsoft.com', 'timeweb.com'],
       intervalSec: 60,
     });
     expect(JSON.parse(config).candidates).toContain('www.microsoft.com');
-    expect(JSON.parse(config).agentVersion).toBe(6);
+    expect(JSON.parse(config).agentVersion).toBe(12);
+    expect(JSON.parse(config)).toMatchObject({
+      auxHost: '138.249.0.38',
+      auxPort: 443,
+      auxSshPort: 2222,
+      auxSshUser: 'root',
+      originalAuxSni: 'timeweb.com',
+      currentAuxSni: 'polsvetsnab.ru',
+    });
     const agent = buildCoverAutoAgentScript();
     expect(agent).toContain('Cascade cover-target watchdog');
     expect(agent).toContain('log_event("rollback"');
@@ -556,11 +608,55 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
     expect(agent).toContain('log_event("vpn_down"');
     expect(agent).toContain('recovered = status == "down"');
     expect(agent).toContain('if recovered:');
+    expect(agent).toContain('def order_candidates(values):');
+    expect(agent).toContain('cleaned = [domain for domain in cleaned if domain != "timeweb.com"] + ["timeweb.com"]');
+    expect(agent).toContain('cleaned = order_candidates(values)');
+    expect(agent).toContain('return order_candidates(CFG.get("candidates") or [])');
     expect(agent).toContain('def save_state(update):');
     expect(agent).toContain('json.dump(current, fh, ensure_ascii=False)');
     expect(agent).not.toContain('json.dump(state, fh, ensure_ascii=False)');
     expect(agent).toContain('for scheme in ("http", "https")');
     expect(agent).toContain('panel login failed');
+    expect(agent).toContain('obj.get("obj"');
+    expect(agent).toContain('shareAddrStrategy');
+    expect(agent).toContain('login rejected:');
+    expect(agent).toContain('def e2e_check(expected_ip=None):');
+    expect(agent).toContain('CASCADE_E2E_EXIT=');
+    expect(agent).toContain('script timed out after');
+    expect(agent).toContain('check AUX link SNI/target');
+    expect(agent).toContain('retry=False');
+    expect(agent).toContain('urllib.error.HTTPError');
+    expect(agent).toContain('aux_get_sni');
+    expect(agent).toContain('apply_aux_pair');
+    expect(agent).toContain('restore_aux_pair');
+    expect(agent).toContain('currentAuxSni');
+    expect(agent).toContain('StrictHostKeyChecking=yes');
+    expect(agent).toContain('def log_event(action, old, new, ok, reason, scope="main"):');
+    expect(agent).toContain('log_event("switch", aux_actual, candidate, None, reason, "aux")');
+    expect(agent).toContain('"result", aux_actual, candidate, True, "E2E restored after AUX SNI switch", "aux"');
+    expect(agent).toContain('log_event("vpn_up", "", "", True, detail, "vpn")');
+    expect(agent).toContain('def active_aux(cfg=None, state=None):');
+    expect(agent).toContain('def aux_egress_ip(aux=None):');
+    expect(agent).toContain('def aux_health(aux=None):');
+    expect(agent).toContain('def verify_active_aux_data_path(aux, sni, state):');
+    expect(agent).toContain('CASCADE_AUX_HEALTH_OK=1');
+    expect(agent).toContain('SNI changes skipped');
+    expect(agent).toContain('replacement required');
+    expect(agent).toContain('def failover_aux(old_aux, current, original, last_detail, state):');
+    expect(agent).toContain('e2e_aux.sh');
+    expect(agent).toContain('/panel/api/server/getConfigJson');
+    expect(agent).toContain('def replace_aux_outbound(template, host, port, sni):');
+    expect(agent).toContain('CASCADE_AUX_E2E_OK=1');
+    expect(agent).toContain('autoFailoverAux');
+    expect(agent).toContain('aux_known_hosts');
+    expect(agent).toContain('CASCADE_AUX_EGRESS_IP=');
+    const statusScript = buildCoverAutoStatusScript();
+    expect(statusScript).toContain(`echo CASCADE_AGENT_STATE_BEGIN
+cat /root/.cascade-manager/cover-auto/state.json 2>/dev/null || echo '{}'
+echo
+echo CASCADE_AGENT_STATE_END`);
+    expect(statusScript).toContain('echo CASCADE_AGENT_EVENTS_BEGIN');
+    expect(statusScript).toContain('echo CASCADE_AGENT_EVENTS_END');
     const pool = buildCoverPoolBody(['timeweb.com', 'yandex.ru']);
     expect(JSON.parse(pool).candidates).toEqual(['timeweb.com', 'yandex.ru']);
     const poolScript = buildCoverPoolSyncScript(['timeweb.com', 'yandex.ru']);
@@ -580,10 +676,99 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
       to: 'yandex.ru',
       ok: true,
       reason: "it's a manual test",
+      scope: 'main',
     });
     expect(eventScript).toContain('events.jsonl');
     expect(eventScript).toContain('timeweb.com');
+    expect(eventScript).toContain('"scope":"main"');
     expect(eventScript).toContain("it'\\''s a manual test");
+    expect(inferCoverAutoEventScope('switch', 'AUX SNI polsvetsnab.ru unreachable from AUX; switching AUX and MAIN outbound')).toBe('aux');
+    expect(inferCoverAutoEventScope('result', 'E2E restored after AUX SNI switch')).toBe('aux');
+    expect(inferCoverAutoEventScope('switch', 'E2E failed and current target unreachable')).toBe('main');
+    expect(inferCoverAutoEventScope('result', 'E2E still failing after switch (check AUX link SNI/target): timeout')).toBe('main');
+    expect(inferCoverAutoEventScope('vpn_up', 'E2E прошёл')).toBe('vpn');
+  });
+
+  it('builds AUX SNI helper, dedicated key, forced-command authorization and cleanup', () => {
+    const keyScript = buildCoverAutoAuxKeyScript();
+    expect(keyScript).toContain("ssh-keygen -q -t ed25519 -N ''");
+    expect(keyScript).toContain('CASCADE_AUX_PUBLIC_KEY=');
+
+    const helper = buildCoverAutoAuxHelperScript(443);
+    expect(helper).toContain('SSH_ORIGINAL_COMMAND');
+    expect(helper).toContain('CASCADE_AUX_SNI=');
+    expect(helper).toContain('SNI_PROBE_SUCCESS_COUNT=');
+    expect(helper).toContain('CASCADE_AUX_SNI_SET=');
+    expect(helper).toContain('CASCADE_AUX_ERROR=');
+    expect(helper).toContain('import ipaddress');
+    expect(helper).toContain('action == "health"');
+    expect(helper).toContain('CASCADE_AUX_HEALTH_OK=1');
+    expect(helper).toContain('CASCADE_AUX_SERVICE=');
+    expect(helper).toContain('CASCADE_AUX_LISTENER=');
+    expect(helper).toContain('action == "egress-ip"');
+    expect(helper).toContain('https://api.ipify.org');
+    expect(helper).toContain('"curl", "-4"');
+    expect(helper).toContain('CASCADE_AUX_EGRESS_IP=');
+    expect(helper).toContain('"run", "-test", "-format=json"');
+    expect(helper).toContain('"systemctl", "restart", "xray"');
+    expect(helper).toContain('-H", "-ltn"');
+    expect(helper).toContain('/var/backups/cascade');
+    expect(() => buildCoverAutoAuxHelperScript(0)).toThrow(/порт AUX/);
+
+    const probe = buildCoverAutoAuxAccessProbeScript({
+      host: '203.0.113.21',
+      sshPort: 22,
+      sshUser: 'root',
+      knownHostsLine: '203.0.113.21 ssh-ed25519 AAAA',
+    });
+    expect(probe).toContain('StrictHostKeyChecking=yes');
+    expect(probe).toContain('ssh -n -F /dev/null');
+    expect(probe).toContain('</dev/null');
+    expect(probe).toContain('CASCADE_AUX_ACCESS_ERROR=get-sni failed');
+    expect(probe).toContain('CASCADE_AUX_ACCESS_ERROR=egress-ip failed');
+    expect(probe).toContain('get-sni');
+    expect(probe).toContain('egress-ip');
+    expect(probe).toContain('CASCADE_AUX_ACCESS_OK=1');
+
+    const dynamicE2e = buildAuxDirectE2eArgsScript({
+      auxUuid: '22222222-2222-4222-8222-222222222222',
+      auxPublicKey: 'abcdefghijklmnop1234567890abcd',
+      auxShortId: 'a1b2c3d4',
+    });
+    expect(dynamicE2e).toContain('host="${1:-}"');
+    expect(dynamicE2e).toContain('22222222-2222-4222-8222-222222222222');
+    expect(dynamicE2e).toContain('abcdefghijklmnop1234567890abcd');
+    expect(dynamicE2e).toContain('a1b2c3d4');
+    expect(dynamicE2e).toContain('CASCADE_AUX_E2E_CLIENT_IP=');
+    expect(dynamicE2e).toContain('CASCADE_AUX_E2E_OK=1');
+    expect(dynamicE2e).not.toContain('auxHost');
+    expect(buildCoverAutoAuxE2eScript({
+      auxUuid: '22222222-2222-4222-8222-222222222222',
+      auxPublicKey: 'abcdefghijklmnop1234567890abcd',
+      auxShortId: 'a1b2c3d4',
+    })).toBe(dynamicE2e);
+
+    const cascadeId = '60bea4ea-bcf0-4770-9997-a2e0db25679d';
+    const setup = buildCoverAutoAuxSetupScript({
+      cascadeId,
+      publicKey: `ssh-ed25519 ${'A'.repeat(68)}`,
+      helperScript: helper,
+    });
+    expect(setup).toContain(Buffer.from(helper, 'utf8').toString('base64'));
+    const encodedAuth = setup.match(/base64\.b64decode\("([^"]+)"\)/)?.[1] ?? '';
+    const authLine = Buffer.from(encodedAuth, 'base64').toString('utf8');
+    expect(authLine).toContain('command="/usr/bin/python3 /root/.cascade-manager/cover-auto/aux-control.py"');
+    expect(authLine).toContain('no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty');
+    expect(authLine).toContain(`cascade-cover-auto-${cascadeId}`);
+    expect(setup).toContain(`/root/.ssh/authorized_keys`);
+    expect(setup).toContain('CASCADE_AUX_AGENT_SETUP=1');
+    expect(() => buildCoverAutoAuxSetupScript({ cascadeId: 'bad id; rm -rf /', publicKey: `ssh-ed25519 ${'A'.repeat(68)}`, helperScript: helper })).toThrow(/ID каскада/);
+    expect(() => buildCoverAutoAuxSetupScript({ cascadeId, publicKey: 'not-a-key', helperScript: helper })).toThrow(/публичный ключ/);
+
+    const cleanup = buildCoverAutoAuxCleanupScript(cascadeId);
+    expect(cleanup).toContain('CASCADE_AUX_AGENT_CLEANED=1');
+    expect(cleanup).toContain(`cascade-cover-auto-${cascadeId}`);
+    expect(cleanup).toContain('rm -f /root/.cascade-manager/cover-auto/aux-control.py');
   });
 
   it('changes only the Reality cover target while keeping the client SNI and keys', () => {

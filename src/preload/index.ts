@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { CascadeApi } from '@shared/api';
+import type { CoverAutoStatus } from '@shared/types';
 
 const api: CascadeApi = {
   app: {
@@ -54,13 +55,21 @@ const api: CascadeApi = {
     applySni: (target, sni) => ipcRenderer.invoke('deploy:applySni', { target, sni }),
     applyCoverTarget: (target) => ipcRenderer.invoke('deploy:applyCoverTarget', { target }),
     saveCoverPool: (candidates) => ipcRenderer.invoke('deploy:saveCoverPool', { candidates }),
-    coverAutoInstall: (intervalSec) => ipcRenderer.invoke('deploy:coverAutoInstall', { intervalSec }),
+    coverAutoInstall: (intervalSec, autoFailoverAux) =>
+      ipcRenderer.invoke('deploy:coverAutoInstall', { intervalSec, autoFailoverAux }),
     coverAutoUninstall: () => ipcRenderer.invoke('deploy:coverAutoUninstall'),
     coverAutoStatus: () => ipcRenderer.invoke('deploy:coverAutoStatus'),
+    onCoverAutoUpdated: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, status: CoverAutoStatus) => listener(status);
+      ipcRenderer.on('cover-auto:updated', handler);
+      return () => ipcRenderer.removeListener('cover-auto:updated', handler);
+    },
     coverAutoTestSwitch: () => ipcRenderer.invoke('deploy:coverAutoTestSwitch'),
     coverAutoRollback: () => ipcRenderer.invoke('deploy:coverAutoRollback'),
     replaceMain: (newMainId, runHardening) =>
       ipcRenderer.invoke('deploy:replaceMain', { newMainId, runHardening }),
+    precheckAux: (newAuxId) => ipcRenderer.invoke('deploy:precheckAux', { newAuxId }),
+    replaceAux: (newAuxId) => ipcRenderer.invoke('deploy:replaceAux', { newAuxId }),
     exposePanel: () => ipcRenderer.invoke('deploy:exposePanel'),
     onProgress: (listener) => {
       const handler = (_event: Electron.IpcRendererEvent, progress: Parameters<typeof listener>[0]) =>
@@ -95,6 +104,11 @@ const api: CascadeApi = {
       const handler = () => listener();
       ipcRenderer.on('vpn:availability-changed', handler);
       return () => ipcRenderer.removeListener('vpn:availability-changed', handler);
+    },
+    onRecoveryNote: (listener: (note: string) => void): (() => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, note: string) => listener(note);
+      ipcRenderer.on('auto-recovery:note', handler);
+      return () => ipcRenderer.removeListener('auto-recovery:note', handler);
     },
   },
   cascades: {

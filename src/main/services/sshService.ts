@@ -1,4 +1,5 @@
 import { Client, type ClientChannel, type ConnectConfig } from 'ssh2';
+import { createHash } from 'node:crypto';
 import net from 'node:net';
 import type { ServerRecord, SshTestResult, HostKeyInspection, PreflightReport } from '@shared/types';
 import { Store } from './store';
@@ -38,6 +39,61 @@ export class SshService {
       client.on('error', (error) => { clearTimeout(timer); finish(error); });
       client.on('close', () => { clearTimeout(timer); if (!settled) finish(); });
       try { client.connect(options); } catch (error) { clearTimeout(timer); finish(error as Error); }
+    });
+  }
+
+  /**
+   * Return an OpenSSH known_hosts line for the confirmed server host key.
+   * The raw key is captured before authentication and must hash to the
+   * operator-confirmed fingerprint stored for this server.
+   */
+  async hostKnownHostsLine(id: string): Promise<string> {
+    const server = this.requireServer(id);
+    const expectedFingerprint = this.store.getHostFingerprint(id);
+    if (!expectedFingerprint) throw new Error('Host key не подтверждён.');
+    const client = new Client();
+    return new Promise((resolve, reject) => {
+      let captured: Buffer | undefined;
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (error?: Error) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        client.end();
+        if (!captured) {
+          reject(error ?? new Error('Host key не получен.'));
+          return;
+        }
+        let knownHostLine: string;
+        try {
+          // ssh2 emits "Host denied (verification failed)" after hostVerifier
+          // returns false; by then the raw key is already captured.
+          const digest = createHash('sha256').update(captured).digest('hex');
+          if (digest !== expectedFingerprint) {
+            reject(new Error('Отпечаток SSH host key не совпадает с сохранённым.'));
+            return;
+          }
+          knownHostLine = formatKnownHostsLine(server.host, server.sshPort, captured);
+        } catch (parseError) {
+          reject(parseError as Error);
+          return;
+        }
+        resolve(knownHostLine);
+      };
+      timer = setTimeout(() => finish(new Error('Таймаут SSH handshake')), 12000);
+      const options: ConnectConfig = {
+        host: server.host, port: server.sshPort, username: server.sshUser,
+        readyTimeout: 10000,
+        hostVerifier: (key: Buffer) => {
+          captured = Buffer.from(key);
+          queueMicrotask(() => finish());
+          return false;
+        }
+      };
+      client.on('error', (error) => finish(error));
+      client.on('close', () => { if (!settled) finish(new Error('SSH-соединение закрыто до получения host key.')); });
+      try { client.connect(options); } catch (error) { finish(error as Error); }
     });
   }
 
@@ -128,14 +184,11 @@ export class SshService {
     const count = this.failures.get(id) ?? 0;
     if (count >= 2) { this.active.set(id, active); throw new Error('Circuit breaker остановил SSH-попытки после двух ошибок аутентификации.'); }
     let client: Client | undefined;
+    let result: { stdout: string; stderr: string; code: number | null };
     try {
       client = await this.connect(server, await this.passwordFor(id), fingerprint, true);
-      const result = await this.execOn(client, command, timeoutMs, input);
+      result = await this.execOn(client, command, timeoutMs, input);
       this.failures.set(id, 0);
-      if (!allowNonZeroExit && result.code !== 0) {
-        throw new Error(result.stderr.trim() || `Удалённая команда завершилась с кодом ${result.code}`);
-      }
-      return result;
     } catch (error) {
       if (isAuthFailure(error as Error)) this.failures.set(id, count + 1);
       throw new Error(friendlySshError(error as Error));
@@ -143,6 +196,17 @@ export class SshService {
       client?.end();
       this.active.set(id, Math.max(0, (this.active.get(id) ?? 1) - 1));
     }
+    if (!allowNonZeroExit && result.code !== 0) {
+      const failure = new Error(result.stderr.trim() || `Удалённая команда завершилась с кодом ${result.code}`);
+      throw new Error(friendlySshError(failure));
+    }
+    return result;
+  }
+
+  private forwardOrigin(server: net.Server): string {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Не удалось открыть локальный порт SSH-туннеля.');
+    return `http://127.0.0.1:${address.port}`;
   }
 
   /** Creates a loopback-only local TCP forward to a service listening on the remote server's loopback. */
@@ -191,10 +255,9 @@ export class SshService {
         forwardServer.once('error', reject);
         forwardServer.listen(0, '127.0.0.1', () => { forwardServer.removeListener('error', reject); resolve(); });
       });
-      const address = forwardServer.address();
-      if (!address || typeof address === 'string') throw new Error('Не удалось открыть локальный порт SSH-туннеля.');
+      const origin = this.forwardOrigin(forwardServer);
       this.failures.set(id, 0);
-      return await callback(`http://127.0.0.1:${address.port}`);
+      return await callback(origin);
     } catch (error) {
       if (isAuthFailure(error as Error)) this.failures.set(id, failures + 1);
       throw new Error(friendlySshError(error as Error));
@@ -370,6 +433,18 @@ export class SshService {
       });
     });
   }
+}
+
+function formatKnownHostsLine(host: string, port: number, key: Buffer): string {
+  if (key.length < 4) throw new Error('Некорректный SSH host key.');
+  const typeLength = key.readUInt32BE(0);
+  if (typeLength < 1 || typeLength > 128 || key.length < 4 + typeLength) throw new Error('Некорректный формат SSH host key.');
+  const keyType = key.subarray(4, 4 + typeLength).toString('ascii');
+  if (!/^(ssh-(ed25519|rsa)|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)$/.test(keyType)) {
+    throw new Error('Неподдерживаемый тип SSH host key.');
+  }
+  const hostField = port === 22 ? host : `[${host}]:${port}`;
+  return `${hostField} ${keyType} ${key.toString('base64')}\n`;
 }
 
 function parseKeyValues(output: string): Record<string, string> {

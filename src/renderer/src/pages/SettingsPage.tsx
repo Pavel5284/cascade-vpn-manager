@@ -46,8 +46,8 @@ export function SettingsPage({
 }: {
   settings: AppSettings;
   coverAuto: CoverAutoStatus | null;
-  onInstallCoverAuto: (intervalSec: number) => void;
-  onUninstallCoverAuto: () => void;
+  onInstallCoverAuto: (intervalSec: number, autoFailoverAux?: boolean) => void | Promise<void>;
+  onUninstallCoverAuto: () => void | Promise<void>;
   onTestCoverSwitch: () => void;
   onRollbackCoverTarget: () => void;
   onSave: (settings: AppSettings) => void;
@@ -347,16 +347,32 @@ export function SettingsPage({
               onChange={(v) => setForm({ ...form, autoCoverTarget: v })}
             />
             <Typography variant="caption" color="text.secondary" component="div" sx={{ mb: 1.5 }}>
-              Если маскировочный домен недоступен с MAIN, приложение проверит запасные домены и заменит только
-              серверный target. SNI, ключи и ссылки клиентов не меняются. При установке или автообновлении
-              агента на MAIN эта опция отключается: заменой тогда занимается агент, и два механизма не должны
-              работать одновременно.
+              Если маскировочный домен недоступен с MAIN или SNI связки MAIN → AUX недоступен с AUX, приложение
+              проверит запасные домены и заменит только серверный target и/или SNI AUX вместе с outbound MAIN.
+              SNI, ключи и ссылки клиентов не меняются. При установке или автообновлении агента на MAIN эта опция
+              отключается: заменой тогда занимается агент, и два механизма не должны работать одновременно.
+            </Typography>
+            <ToggleRow
+              title="Переключаться на резервный AUX при падении активного"
+              checked={form.autoFailoverAux ?? false}
+              onChange={(v) => setForm({ ...form, autoFailoverAux: v })}
+              disabled={!form.autoCoverTarget && !form.serverSideCoverAuto}
+            />
+            <Typography variant="caption" color="text.secondary" component="div" sx={{ mb: 1.5 }}>
+              Если активный AUX недоступен и автоподбор SNI не восстановил связку MAIN → AUX, выполняется
+              автоматическое переключение на сервер с ролью «Резервный AUX» и подтверждённым SSH host key; новый AUX
+              проходит Stage 1, проверку реального прохода данных и Stage 3, клиентские ключи, UUID, shortId и ссылки
+              не меняются. В режиме приложения переключение работает, пока приложение открыто и включён фоновый
+              мониторинг, а также включена автоматическая смена cover target. В серверном режиме переключение выполняет
+              агент на MAIN без открытого приложения; для этого при установке или обновлении агента резервные AUX
+              заранее подготавливаются, а изменение настройки синхронизирует конфиг агента. Второй AUX необязателен:
+              если сервера с ролью «Резервный AUX» нет, агент и замена cover target/SNI продолжат работать с одним AUX.
             </Typography>
             <ActionRow
               label="Агент на сервере"
               caption={
                 coverAuto?.active
-                  ? `v${coverAuto.agentVersion || '?'} · работает без приложения · target ${coverAuto.currentTarget || '—'} · исходный ${coverAuto.originalTarget || '—'}`
+                  ? `v${coverAuto.agentVersion || '?'} · работает без приложения · target ${coverAuto.currentTarget || '—'} (исх. ${coverAuto.originalTarget || '—'}) · AUX SNI ${coverAuto.currentAuxSni || '—'} (исх. ${coverAuto.originalAuxSni || '—'})`
                   : 'Установите агента, чтобы замена работала при закрытом приложении'
               }
             >
@@ -369,7 +385,7 @@ export function SettingsPage({
                     startIcon={<Download size={14} />}
                     onClick={() => {
                       setForm({ ...form, serverSideCoverAuto: true, autoCoverTarget: false });
-                      onInstallCoverAuto(form.monitorIntervalSec);
+                      void onInstallCoverAuto(form.monitorIntervalSec, form.autoFailoverAux ?? false);
                     }}
                   >
                     Обновить
@@ -395,7 +411,7 @@ export function SettingsPage({
                   startIcon={<Download size={14} />}
                   onClick={() => {
                     setForm({ ...form, serverSideCoverAuto: true, autoCoverTarget: false });
-                    onInstallCoverAuto(form.monitorIntervalSec);
+                    void onInstallCoverAuto(form.monitorIntervalSec, form.autoFailoverAux ?? false);
                   }}
                 >
                   Установить на MAIN

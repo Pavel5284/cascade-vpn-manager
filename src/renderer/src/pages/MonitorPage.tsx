@@ -237,15 +237,37 @@ export function MonitorPage({
             <Notice severity={health.ok ? 'success' : 'warning'}>
               Сводка полной проверки · {fmtDate(health.checkedAt)}. {health.verdict}
             </Notice>
-            {health.flow && (
-              <Notice severity={health.flow.ok ? 'success' : 'error'}>
-                Поток данных MAIN → AUX: {health.flow.detail}
-              </Notice>
-            )}
-            {health.clientFlow && (
-              <Notice severity={health.clientFlow.ok ? 'success' : 'error'}>
-                Клиент → MAIN → AUX (Reality E2E): {health.clientFlow.detail}
-              </Notice>
+            {health.mains && health.mains.length > 1 ? (
+              health.mains.map((main) => (
+                <Stack key={main.serverId} spacing={1}>
+                  <Typography variant="subtitle2" color="text.secondary">
+                    {main.primary ? 'Основной MAIN' : 'Параллельный MAIN'} · {main.host}
+                  </Typography>
+                  {main.flow && (
+                    <Notice severity={main.flow.ok ? 'success' : 'error'}>
+                      Поток данных MAIN → AUX: {main.flow.detail}
+                    </Notice>
+                  )}
+                  {main.clientFlow && (
+                    <Notice severity={main.clientFlow.ok ? 'success' : 'error'}>
+                      Клиент → MAIN → AUX (Reality E2E): {main.clientFlow.detail}
+                    </Notice>
+                  )}
+                </Stack>
+              ))
+            ) : (
+              <>
+                {health.flow && (
+                  <Notice severity={health.flow.ok ? 'success' : 'error'}>
+                    Поток данных MAIN → AUX: {health.flow.detail}
+                  </Notice>
+                )}
+                {health.clientFlow && (
+                  <Notice severity={health.clientFlow.ok ? 'success' : 'error'}>
+                    Клиент → MAIN → AUX (Reality E2E): {health.clientFlow.detail}
+                  </Notice>
+                )}
+              </>
             )}
             {health.recoveryNote && (
               <Notice severity="info">Авто-восстановление: {health.recoveryNote}</Notice>
@@ -404,8 +426,11 @@ export function MonitorPage({
                       <TableCell>{result.rttMs !== undefined ? `${result.rttMs} мс` : '—'}</TableCell>
                       <TableCell>{result.lossPct !== undefined ? `${result.lossPct}%` : '—'}</TableCell>
                       <TableCell>
-                        <Typography variant="body2" color={result.ok ? 'success.main' : 'error.main'}>
-                          {result.ok ? 'Успешно' : 'Ошибка'}
+                        <Typography
+                          variant="body2"
+                          color={result.skipped ? 'text.secondary' : result.ok ? 'success.main' : 'error.main'}
+                        >
+                          {result.skipped ? 'Не выполнялось' : result.ok ? 'Успешно' : 'Ошибка'}
                         </Typography>
                         <Typography variant="caption" color="text.secondary">
                           {result.detail}

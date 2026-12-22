@@ -12,7 +12,31 @@ import { useAppStore } from '../store/useAppStore';
 import { ActionButton, Field, Modal, Notice, PageHeading, SectionCard, SelectField, StatusChip } from '../ui';
 import { errorText, fmtBytes, fmtDate, fmtLogTime } from '../format';
 
-export function ClientsPage({ cascade, mainServer, deployInfo }: { cascade: ReturnType<typeof useAppStore.getState>['cascade']; mainServer?: ServerRecord; deployInfo: DeployInfo | null }) {
+export function ClientsPage({ cascade, servers, mainServer, deployInfo }: { cascade: ReturnType<typeof useAppStore.getState>['cascade']; servers: ServerRecord[]; mainServer?: ServerRecord; deployInfo: DeployInfo | null }) {
+  const primaryMain = servers.find((server) => server.role === 'main') ?? mainServer;
+  const parallelMains = servers.filter((server) => server.role === 'main-parallel' && server.parallelConnected);
+  const activeMains = [primaryMain, ...parallelMains].filter((server): server is ServerRecord => Boolean(server));
+  const parallelKey = parallelMains.map((server) => server.id).join(',');
+  const [parallelPanelInfo, setParallelPanelInfo] = useState<Record<string, DeployInfo>>({});
+  useEffect(() => {
+    let cancelled = false;
+    if (!parallelKey) {
+      setParallelPanelInfo({});
+      return;
+    }
+    void Promise.all(
+      parallelKey.split(',').map(async (id) => {
+        const info = await window.cascade.deploy.parallelMainInfo(id).catch(() => null);
+        return [id, info] as const;
+      }),
+    ).then((entries) => {
+      if (cancelled) return;
+      setParallelPanelInfo(
+        Object.fromEntries(entries.filter((entry): entry is readonly [string, DeployInfo] => Boolean(entry[1]))),
+      );
+    });
+    return () => { cancelled = true; };
+  }, [parallelKey]);
   const [link, setLink] = useState('');
   const [qr, setQr] = useState('');
   const [panelUrl, setPanelUrl] = useState<string | null>(deployInfo?.publicPanelUrl ?? null);
@@ -27,6 +51,23 @@ export function ClientsPage({ cascade, mainServer, deployInfo }: { cascade: Retu
     finally { useAppStore.getState().setEvents(await window.cascade.events.list().catch(() => [])); }
   }
 
+  async function exposeParallelPanel(server: ServerRecord) {
+    runClientAction(`expose-parallel-${server.id}`, async () => {
+      try {
+        const access = await window.cascade.deploy.exposePanel(server.id);
+        const info = await window.cascade.deploy.parallelMainInfo(server.id).catch(() => null);
+        if (info) {
+          setParallelPanelInfo((previous) => ({ ...previous, [server.id]: info }));
+        }
+        useAppStore.getState().notify('warning', `Прямой HTTPS-доступ к панели ${server.label} (${server.host}) открыт: ${access.url}. Откройте TCP ${access.panelPort} в firewall провайдера, иначе доступ извне не будет работать.`);
+      } catch (e) {
+        useAppStore.getState().notify('error', errorText(e));
+      } finally {
+        useAppStore.getState().setEvents(await window.cascade.events.list().catch(() => []));
+      }
+    });
+  }
+
   const [panelClients, setPanelClients] = useState<ManagedClientSummary[]>([]);
   const [panelLoading, setPanelLoading] = useState(false);
   const [clientAction, setClientAction] = useState<string | null>(null);
@@ -39,6 +80,14 @@ export function ClientsPage({ cascade, mainServer, deployInfo }: { cascade: Retu
     });
   }
   const [selectedClient, setSelectedClient] = useState<ManagedClientDetails | null>(null);
+  const [endpointViews, setEndpointViews] = useState<Array<{
+    key: string;
+    host: string;
+    link: string;
+    qr: string;
+    servers: string[];
+    roles: Array<'main' | 'main-parallel'>;
+  }>>([]);
   const [stats, setStats] = useState<ManagedClientStats | null>(null);
   const [newEmail, setNewEmail] = useState('');
   const [newFlow, setNewFlow] = useState<'xtls-rprx-vision' | ''>('xtls-rprx-vision');
@@ -56,9 +105,43 @@ export function ClientsPage({ cascade, mainServer, deployInfo }: { cascade: Retu
       // Two separate PanelApiClient sessions (and two SSH forwards) racing on the
       // same panel session caused intermittent auth/tunnel failures. Fetch in order.
       const details = await window.cascade.clients.getPanel(client.email);
+      const endpoints = details.endpoints?.length ? details.endpoints : [{
+        serverId: 'primary',
+        label: 'MAIN',
+        host: details.host,
+        sshHost: details.host,
+        role: 'main' as const,
+        port: details.clientPort,
+        link: details.link,
+      }];
+      const grouped = new Map<string, { host: string; link: string; servers: string[]; roles: Array<'main' | 'main-parallel'> }>();
+      for (const endpoint of endpoints) {
+        const serverLabel = `${endpoint.label} (${endpoint.sshHost})`;
+        const existing = grouped.get(endpoint.link);
+        if (existing) {
+          if (!existing.servers.includes(serverLabel)) existing.servers.push(serverLabel);
+          if (!existing.roles.includes(endpoint.role)) existing.roles.push(endpoint.role);
+        } else {
+          grouped.set(endpoint.link, {
+            host: endpoint.host,
+            link: endpoint.link,
+            servers: [serverLabel],
+            roles: [endpoint.role],
+          });
+        }
+      }
+      const views = await Promise.all(
+        [...grouped.values()].map(async (group, index) => ({
+          key: `${index}-${group.host}`,
+          ...group,
+          qr: await window.cascade.clients.makeQr(group.link),
+        })),
+      );
+      const primaryQr = views.find((view) => view.roles.includes('main'))?.qr ?? views[0]?.qr ?? await window.cascade.clients.makeQr(details.link);
       setSelectedClient(details);
+      setEndpointViews(views);
       setLink(details.link);
-      setQr(await window.cascade.clients.makeQr(details.link));
+      setQr(primaryQr);
       setStats(await window.cascade.clients.getPanelStats(client.email));
     } catch (e) { useAppStore.getState().notify('error', errorText(e)); }
   }
@@ -103,9 +186,95 @@ export function ClientsPage({ cascade, mainServer, deployInfo }: { cascade: Retu
   }
 
   return <>
-    <PageHeading eyebrow="Доступ пользователей" title="Клиенты" description="Клиентская ссылка, полученная при автоматическом деплое каскада. Управление дополнительными клиентами — через 3x-ui." />
+    <PageHeading eyebrow="Доступ пользователей" title="Клиенты" description="Общий список клиентов для основного и параллельных MAIN. Клиентские ключи, SNI и ссылки не зависят от конкретного MAIN." />
 
-    {deployInfo?.status === 'ready' && <SectionCard title="Все клиенты MAIN" subtitle="Список, ключи и управление через API 3x-ui"
+    {activeMains.length > 1 && (
+      <Notice severity="info" sx={{ mb: 2 }}>
+        Клиенты и серверные SNI общие для активных MAIN: {activeMains.map((server) => `${server.label} (${server.publicHost ?? server.host})`).join(', ')}.
+        Список ниже — объединённый: добавление, изменение и удаление клиента синхронизируются на все активные MAIN.
+      </Notice>
+    )}
+
+    {parallelMains.length > 0 && (
+      <SectionCard
+        title="Панели параллельных MAIN"
+        subtitle="У каждого MAIN своя панель 3x-ui на 127.0.0.1; вход в неё возможен только через SSH-туннель"
+        sx={{ mb: 2 }}
+      >
+        <Stack spacing={1.5}>
+          {parallelMains.map((server) => {
+            const info = parallelPanelInfo[server.id];
+            return (
+              <Paper key={server.id} variant="outlined" sx={{ p: 1.5 }}>
+                <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ alignItems: { xs: 'flex-start', sm: 'center' }, justifyContent: 'space-between' }}>
+                  <Box>
+                    <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
+                      {server.label} — {server.publicHost ?? server.host}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary">
+                      SSH {server.host}:{server.sshPort} · клиентский порт {cascade?.settings.clientPort ?? 443}
+                      {server.publicHost ? ` · домен клиентов ${server.publicHost}` : ' · без публичного домена'}
+                    </Typography>
+                  </Box>
+                  <StatusChip tone="green" label="Подключён к AUX" />
+                </Stack>
+                {info ? (
+                  <Stack spacing={0.5} sx={{ mt: 1.25 }}>
+                    <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                      <Typography variant="caption" color="text.secondary">Логин 3x-ui:</Typography>
+                      <Typography variant="caption" sx={{ fontFamily: 'monospace' }}>{info.panelUsername}</Typography>
+                      <Button size="small" startIcon={<Copy size={12} />} onClick={() => void navigator.clipboard.writeText(info.panelUsername)}>копировать</Button>
+                    </Stack>
+                    <Stack direction="row" spacing={1} sx={{ alignItems: 'center', flexWrap: 'wrap' }}>
+                      <Typography variant="caption" color="text.secondary">Пароль 3x-ui:</Typography>
+                      <Typography variant="caption" sx={{ fontFamily: 'monospace' }}>{info.panelPassword}</Typography>
+                      <Button size="small" startIcon={<Copy size={12} />} onClick={() => void navigator.clipboard.writeText(info.panelPassword)}>копировать</Button>
+                    </Stack>
+                    <Typography variant="caption" color="text.secondary">
+                      Панель: <Box component="code">127.0.0.1:{info.panelPort}{info.panelBasePath}</Box> · target/SNI общие с каскадом
+                    </Typography>
+                    {info.publicPanelUrl ? (
+                      <>
+                        <Stack spacing={1} sx={{ width: '100%', mt: 0.5 }}>
+                          <Paper variant="outlined" sx={{ p: 1, px: 1.5, overflowWrap: 'anywhere', fontFamily: 'monospace', fontSize: 12 }}>{info.publicPanelUrl}</Paper>
+                          <Button variant="outlined" size="small" startIcon={<Copy size={14} />} onClick={() => void navigator.clipboard.writeText(info.publicPanelUrl!)}>Копировать</Button>
+                        </Stack>
+                        <Typography variant="caption" color="text.secondary" component="div">
+                          Прямой HTTPS-доступ включён. {info.panelCertificate === 'letsencrypt-ip'
+                            ? "Доверенный IP-сертификат Let's Encrypt с автообновлением."
+                            : 'Самоподписанный сертификат — браузер покажет предупреждение; откройте TCP 80 и повторите операцию для доверенного сертификата.'}
+                        </Typography>
+                      </>
+                    ) : (
+                      <Typography variant="caption" color="text.secondary" component="div">
+                        Панель доступна через SSH-туннель. Прямой доступ с этой вкладки не включён.
+                      </Typography>
+                    )}
+                    <Box>
+                      <ActionButton
+                        variant="outlined"
+                        size="small"
+                        loading={clientAction === `expose-parallel-${server.id}`}
+                        startIcon={<ExternalLink size={14} />}
+                        onClick={() => void exposeParallelPanel(server)}
+                      >
+                        {info.publicPanelUrl ? 'Переоткрыть прямой доступ' : 'Открыть панель в интернет (HTTPS)'}
+                      </ActionButton>
+                    </Box>
+                  </Stack>
+                ) : (
+                  <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 1 }}>
+                    Данные панели защищены и появятся после успешного подключения MAIN.
+                  </Typography>
+                )}
+              </Paper>
+            );
+          })}
+        </Stack>
+      </SectionCard>
+    )}
+
+    {deployInfo?.status === 'ready' && <SectionCard title="Все клиенты MAIN" subtitle={activeMains.length > 1 ? `Общий список MAIN: ${activeMains.map((server) => server.host).join(', ')}` : 'Список, ключи и управление через API 3x-ui'}
       action={<ActionButton variant="outlined" size="small" loading={panelLoading || clientAction === 'clients-refresh'} startIcon={<RefreshCw size={14} />} onClick={() => runClientAction('clients-refresh', refreshPanelClients)}>Обновить</ActionButton>} sx={{ mb: 2 }}>
       {panelClients.length === 0 ? <Typography variant="body2" color="text.secondary">Клиенты не загружены. Нажмите «Обновить».</Typography> : <TableContainer>
         <Table size="small">
@@ -172,16 +341,55 @@ export function ClientsPage({ cascade, mainServer, deployInfo }: { cascade: Retu
       </Grid>
     </SectionCard>}
 
-    {link && qr && <Modal title="Данные подключения" subtitle={selectedClient ? `Клиент ${selectedClient.email}` : 'VLESS + Reality + Vision'} onClose={() => { setLink(''); setQr(''); setSelectedClient(null); setStats(null); }}>
+    {link && qr && <Modal
+      title="Данные подключения"
+      subtitle={selectedClient
+        ? `Клиент ${selectedClient.email}${endpointViews.length > 1 ? ` · ссылки для MAIN (${endpointViews.length})` : ''}`
+        : 'VLESS + Reality + Vision'}
+      onClose={() => { setLink(''); setQr(''); setEndpointViews([]); setSelectedClient(null); setStats(null); }}
+    >
       <Stack spacing={2}>
-        <Paper variant="outlined" sx={{ p: 1, bgcolor: 'common.white', width: 220, height: 220, mx: 'auto' }}>
-          <Box component="img" src={qr} alt="QR-код VLESS" sx={{ width: '100%', height: '100%', objectFit: 'contain' }} />
-        </Paper>
-        <Typography variant="subtitle2" sx={{ textAlign: 'center' }}>Отсканируйте QR-код в клиенте</Typography>
-        <Stack direction="row" spacing={1} sx={{ alignItems: 'center' }}>
-          <Paper variant="outlined" sx={{ p: 1, px: 1.5, flex: 1, overflowWrap: 'anywhere', fontFamily: 'monospace', fontSize: 12 }}>{link}</Paper>
-          <Button variant="outlined" startIcon={<Copy size={16} />} onClick={() => void navigator.clipboard.writeText(link)}>Копировать</Button>
-        </Stack>
+        {endpointViews.length > 1 && (
+          <Notice severity="info">
+            Ключи, UUID, shortId и SNI у ссылок одинаковые — отличается только адрес MAIN. Можно выдать пользователю обе
+            ссылки или одну общую доменную, если оба MAIN используют один домен с двумя A-записями.
+          </Notice>
+        )}
+        <Grid container spacing={2}>
+          {endpointViews.map((view) => (
+            <Grid key={view.key} size={{ xs: 12, md: endpointViews.length > 1 ? 6 : 12 }}>
+              <Paper variant="outlined" sx={{ p: 2, height: '100%' }}>
+                <Stack spacing={1.5} sx={{ alignItems: 'center' }}>
+                  <Box>
+                    <Typography variant="subtitle2" sx={{ textAlign: 'center' }}>
+                      {view.roles.length === 2
+                        ? 'Общий домен для всех MAIN'
+                        : view.roles.includes('main')
+                          ? 'Основной MAIN'
+                          : 'Параллельный MAIN'}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary" component="div" sx={{ textAlign: 'center' }}>
+                      {view.servers.join(' · ')}
+                    </Typography>
+                    <Typography variant="caption" color="text.secondary" component="div" sx={{ textAlign: 'center' }}>
+                      Адрес в ссылке: {view.host}
+                    </Typography>
+                  </Box>
+                  <Paper variant="outlined" sx={{ p: 1, bgcolor: 'common.white', width: 200, height: 200 }}>
+                    <Box component="img" src={view.qr} alt={`QR-код VLESS ${view.host}`} sx={{ width: '100%', height: '100%', objectFit: 'contain' }} />
+                  </Paper>
+                  <Typography variant="caption" color="text.secondary" sx={{ textAlign: 'center' }}>
+                    Отсканируйте QR-код в клиенте
+                  </Typography>
+                  <Stack spacing={1} sx={{ width: '100%' }}>
+                    <Paper variant="outlined" sx={{ p: 1, px: 1.5, minWidth: 0, overflowWrap: 'anywhere', fontFamily: 'monospace', fontSize: 12 }}>{view.link}</Paper>
+                    <Button variant="outlined" fullWidth startIcon={<Copy size={16} />} onClick={() => void navigator.clipboard.writeText(view.link)}>Копировать</Button>
+                  </Stack>
+                </Stack>
+              </Paper>
+            </Grid>
+          ))}
+        </Grid>
         {selectedClient && <Stack spacing={2}>
           <Paper variant="outlined" sx={{ p: 2 }}>
             <Grid container spacing={2}>

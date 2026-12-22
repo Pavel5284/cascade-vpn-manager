@@ -15,7 +15,7 @@ export const sniHostnameSchema = hostnameSchema.refine((value) => {
 export const serverDraftSchema = z.object({
   id: z.string().uuid().optional(),
   label: z.string().trim().min(1).max(60),
-  role: z.enum(['main', 'aux', 'aux-standby', 'retired']),
+  role: z.enum(['main', 'main-parallel', 'aux', 'aux-standby', 'retired']),
   host: hostname,
   publicHost: z.union([sniHostnameSchema, z.literal('')]).optional(),
   sshPort: z.number().int().min(1).max(65535).default(22),

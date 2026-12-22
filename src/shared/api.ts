@@ -32,6 +32,7 @@ import type {
   ServerHealthReport,
   LinkThroughputReport,
   VpnAvailabilityEvent,
+  ParallelMainDeployResult,
 } from './types';
 
 export interface CascadeApi {
@@ -113,9 +114,15 @@ export interface CascadeApi {
       newMainId: string,
       runHardening: boolean,
     ): Promise<{ main: MainDeployState; stage3: Stage3DeployState }>;
+    /** Deploy a second active MAIN that shares client keys and the same AUX. */
+    parallelMain(serverId: string, runHardening: boolean): Promise<ParallelMainDeployResult>;
+    /** Re-copy the 3x-ui client list from the primary MAIN to an attached parallel MAIN. */
+    syncParallelMainClients(serverId: string): Promise<{ syncedClients: number }>;
+    /** Read panel/deploy details of a connected parallel MAIN from its encrypted snapshot. */
+    parallelMainInfo(serverId: string): Promise<DeployInfo | null>;
     precheckAux(newAuxId: string): Promise<AuxPrecheckReport>;
     replaceAux(newAuxId: string): Promise<{ aux: AuxDeployState; stage3: Stage3DeployState }>;
-    exposePanel(): Promise<PanelAccess>;
+    exposePanel(mainId?: string): Promise<PanelAccess>;
     onProgress(listener: (progress: DeployProgress) => void): () => void;
     getHardeningPreview(): Promise<{ ssh: string; fail2ban: string; sysctl: string; firewall: string }>;
   };

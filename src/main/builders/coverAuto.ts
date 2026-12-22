@@ -40,7 +40,7 @@ export const COVER_AUTO_DIR = '/root/.cascade-manager/cover-auto';
 export const COVER_AUTO_SERVICE = 'cascade-cover-auto.service';
 export const COVER_AUTO_AUX_HELPER_PATH = `${COVER_AUTO_DIR}/aux-control.py`;
 /** Bump when agent.py/probe.sh/config contract changes; the app auto-updates installed agents. */
-export const COVER_AUTO_AGENT_VERSION = 12;
+export const COVER_AUTO_AGENT_VERSION = 13;
 
 /** Server-side copy of the operator's SNI pool. The agent re-reads it every cycle. */
 export function buildCoverPoolBody(candidates: string[]): string {
@@ -785,6 +785,30 @@ def aux_egress_ip(aux=None):
     return ip
 
 
+def aux_get_shared_target(aux=None):
+    try:
+        rc, out, err = aux_ssh("get-shared-target", timeout=30, aux=aux)
+    except Exception:
+        return ""
+    if rc != 0:
+        return ""
+    for line in out.splitlines():
+        if line.startswith("CASCADE_COVER_TARGET="):
+            return hostname_ok(line.split("=", 1)[1])
+    return ""
+
+
+def aux_set_shared_target(target, aux=None):
+    target = hostname_ok(target)
+    if not target:
+        raise RuntimeError("invalid shared cover target")
+    rc, out, err = aux_ssh("set-shared-target " + target, timeout=40, aux=aux)
+    confirmed = any(line.strip() == "CASCADE_COVER_TARGET_SET=" + target for line in out.splitlines())
+    if rc != 0 or not confirmed:
+        raise RuntimeError(aux_error_text(out, err))
+    return target
+
+
 def aux_health(aux=None):
     """Check helper reachability together with Xray service, listener and inbound config."""
     try:
@@ -1271,14 +1295,34 @@ def cycle():
     original = CFG["originalTarget"]
     original_aux = CFG.get("originalAuxSni") or CFG.get("currentAuxSni") or ""
     current_aux = state.get("currentAuxSni") or CFG.get("currentAuxSni") or original_aux
+    shared_target = aux_get_shared_target(aux_active)
+    local_target = current_target_from_disk() or current
+    if shared_target and shared_target != local_target:
+        if probe_ok(shared_target):
+            try:
+                previous = set_target(CFG, shared_target)
+                log_event("switch", previous, shared_target, None, "shared cover target sync")
+                current = shared_target
+                save_state({"currentTarget": shared_target, "originalTarget": original})
+            except Exception as exc:
+                log_event("skip", local_target, shared_target, None, "shared cover target sync failed: " + str(exc)[:160])
+                PANEL = None
+        else:
+            log_skip(local_target, "shared target " + shared_target + " unreachable from this MAIN; keeping local target", "main")
     healthy, failure_detail = e2e_check()
     last_detail = failure_detail
     record_vpn_state(healthy, state)
     if healthy:
         current = current_target_from_disk() or current
+        if current and not shared_target:
+            try:
+                aux_set_shared_target(current, aux_active)
+            except Exception:
+                pass
         update = {
             "currentTarget": current,
             "originalTarget": original,
+            "lastFailureAt": 0,
             "auxServerId": aux_active["id"],
             "auxHost": aux_active["host"],
             "auxPort": aux_active["port"],
@@ -1330,6 +1374,10 @@ def cycle():
             record_vpn_state(switched_ok, load_state())
             if switched_ok:
                 log_event("result", previous, candidate, True, "E2E restored")
+                try:
+                    aux_set_shared_target(candidate, aux_active)
+                except Exception as exc:
+                    log_event("skip", previous, candidate, None, "shared cover target publish failed: " + str(exc)[:160])
                 save_state({"currentTarget": candidate, "originalTarget": original})
                 return
             log_event("result", previous, candidate, False, "E2E still failing after switch (check AUX link SNI/target): " + switch_detail)
@@ -1474,6 +1522,10 @@ def cycle():
         try:
             old = set_target(CFG, original)
             log_event("rollback", old, original, False, "no candidate restored E2E; original target restored: " + last_detail)
+            try:
+                aux_set_shared_target(original, aux_active)
+            except Exception:
+                pass
         except Exception as exc:
             log_event("skip", current, original, None, "original target rollback failed: " + str(exc)[:160])
             PANEL = None
@@ -1574,6 +1626,7 @@ export function buildCoverAutoAuxHelperScript(port: number): string {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Некорректный порт AUX для helper-скрипта.');
   return `#!/usr/bin/env python3
 """Restricted AUX helper for the MAIN cover-target agent. Executed as a forced SSH command."""
+import fcntl
 import ipaddress
 import json
 import os
@@ -1587,6 +1640,8 @@ from pathlib import Path
 
 CONFIG_PATH = Path("/usr/local/etc/xray/config.json")
 BACKUP_DIR = Path("/var/backups/cascade")
+SHARED_TARGET_PATH = Path("/root/.cascade-manager/cover-auto/shared-cover-target")
+LOCK_PATH = Path("/root/.cascade-manager/cover-auto/aux-control.lock")
 PORT = ${port}
 HOSTNAME_RE = re.compile(r"^(?=.{3,253}$)(?=.*\\.)(?![0-9.]+$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))+$", re.I)
 
@@ -1714,6 +1769,16 @@ def activate_config(text, stat_result):
 
 
 def set_sni(sni):
+    LOCK_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(LOCK_PATH, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            return set_sni_locked(sni)
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def set_sni_locked(sni):
     original_text = CONFIG_PATH.read_text(encoding="utf-8")
     original = load_config()
     current = read_sni(original)
@@ -1747,6 +1812,27 @@ def set_sni(sni):
             raise RuntimeError(str(exc)[:120] + "; rollback failed: " + str(rollback_exc)[:120])
         raise
     print("CASCADE_AUX_SNI_SET=" + sni)
+    return 0
+
+
+def get_shared_target():
+    try:
+        value = SHARED_TARGET_PATH.read_text(encoding="utf-8").strip()
+    except Exception:
+        return ""
+    return valid_host(value)
+
+
+def set_shared_target(target):
+    target = valid_host(target)
+    if not target:
+        raise RuntimeError("invalid cover target")
+    SHARED_TARGET_PATH.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = SHARED_TARGET_PATH.with_name("shared-cover-target.%d.tmp" % os.getpid())
+    tmp.write_text(target + "\\n", encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, SHARED_TARGET_PATH)
+    print("CASCADE_COVER_TARGET_SET=" + target)
     return 0
 
 
@@ -1821,6 +1907,18 @@ def main():
             return set_sni(sni)
         except Exception as exc:
             return fail(str(exc))
+    if action == "get-shared-target":
+        if len(parts) != 1:
+            return fail("get-shared-target takes no arguments")
+        print("CASCADE_COVER_TARGET=" + get_shared_target())
+        return 0
+    if action == "set-shared-target":
+        if len(parts) != 2:
+            return fail("usage: set-shared-target <host>")
+        try:
+            return set_shared_target(parts[1])
+        except Exception as exc:
+            return fail(str(exc))
     if action == "egress-ip":
         if len(parts) != 1:
             return fail("egress-ip takes no arguments")
@@ -1858,13 +1956,16 @@ if __name__ == "__main__":
 
 export function buildCoverAutoAuxSetupScript(input: {
   cascadeId: string;
+  agentId?: string;
   publicKey: string;
   helperScript: string;
 }): string {
   if (!/^[A-Za-z0-9-]{1,80}$/.test(input.cascadeId)) throw new Error('Некорректный ID каскада для authorized_keys AUX.');
+  const agentId = (input.agentId ?? input.cascadeId).trim();
+  if (!/^[A-Za-z0-9-]{1,140}$/.test(agentId)) throw new Error('Некорректный ID агента для authorized_keys AUX.');
   const publicKey = input.publicKey.trim();
   if (!/^ssh-ed25519 [A-Za-z0-9+/=]{20,200}$/.test(publicKey)) throw new Error('Некорректный публичный ключ агента для AUX.');
-  const marker = `cascade-cover-auto-${input.cascadeId}`;
+  const marker = `cascade-cover-auto-${agentId}`;
   const authLine = `command="/usr/bin/python3 ${COVER_AUTO_AUX_HELPER_PATH}",no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty ${publicKey} ${marker}`;
   return `set -Eeuo pipefail
 command -v python3 >/dev/null || { echo 'python3 not found' >&2; exit 1; }
@@ -1886,7 +1987,7 @@ marker = "${marker}"
 line = base64.b64decode("${b64(authLine)}").decode("utf-8")
 path = pathlib.Path("/root/.ssh/authorized_keys")
 existing = path.read_text(encoding="utf-8", errors="replace").splitlines() if path.exists() else []
-kept = [item for item in existing if marker not in item]
+kept = [item for item in existing if marker not in item.split()]
 kept.append(line)
 tmp = path.with_name("authorized_keys.cascade.tmp")
 tmp.write_text("\\n".join(kept) + "\\n", encoding="utf-8")
@@ -1897,27 +1998,39 @@ echo CASCADE_AUX_AGENT_SETUP=1
 `;
 }
 
-export function buildCoverAutoAuxCleanupScript(cascadeId: string): string {
+export function buildCoverAutoAuxCleanupScript(cascadeId: string, agentId?: string): string {
   if (!/^[A-Za-z0-9-]{1,80}$/.test(cascadeId)) throw new Error('Некорректный ID каскада для очистки AUX.');
-  const marker = `cascade-cover-auto-${cascadeId}`;
+  const id = (agentId ?? cascadeId).trim();
+  if (!/^[A-Za-z0-9-]{1,140}$/.test(id)) throw new Error('Некорректный ID агента для очистки AUX.');
+  const marker = `cascade-cover-auto-${id}`;
   return `set -Eeuo pipefail
-python3 - <<'CASCADE_AUX_CLEAN_PY'
+other_agents="$(python3 - <<'CASCADE_AUX_CLEAN_PY'
 import os
 import pathlib
 marker = "${marker}"
 path = pathlib.Path("/root/.ssh/authorized_keys")
+other = 0
 if path.exists():
     lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    kept = [line for line in lines if marker not in line]
+    kept = [line for line in lines if marker not in line.split()]
     if len(kept) != len(lines):
         tmp = path.with_name("authorized_keys.cascade.tmp")
         tmp.write_text(("\\n".join(kept) + "\\n") if kept else "", encoding="utf-8")
         os.chmod(tmp, 0o600)
         tmp.replace(path)
+    for line in kept:
+        if any(token.startswith("cascade-cover-auto-") for token in line.split()):
+            other += 1
+print(other)
 CASCADE_AUX_CLEAN_PY
-rm -f ${COVER_AUTO_AUX_HELPER_PATH}
-rmdir ${COVER_AUTO_DIR} 2>/dev/null || true
-rmdir /root/.cascade-manager 2>/dev/null || true
+)"
+if [[ "\${other_agents:-0}" == "0" ]]; then
+  rm -f ${COVER_AUTO_AUX_HELPER_PATH}
+  rm -f ${COVER_AUTO_DIR}/shared-cover-target
+  rm -f ${COVER_AUTO_DIR}/aux-control.lock
+  rmdir ${COVER_AUTO_DIR} 2>/dev/null || true
+  rmdir /root/.cascade-manager 2>/dev/null || true
+fi
 echo CASCADE_AUX_AGENT_CLEANED=1
 `;
 }

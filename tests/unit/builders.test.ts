@@ -25,6 +25,7 @@ import {
 import { buildEnsureSwapScript } from '@main/builders/swap';
 import {
   buildAuxAllowNewMainScript,
+  buildAuxFirewallSyncScript,
   buildAuxFirewallVerificationScript,
   buildAuxRemoveStaleMainScript,
   buildMainClientFirewallApplyScript,
@@ -445,6 +446,26 @@ describe('AUX UFW verification builder', () => {
     expect(() => buildAuxFirewallVerificationScript('45.90.34.51', 0)).toThrow(/Порт AUX/);
     expect(() => buildAuxFirewallVerificationScript('', 443)).toThrow(/IP-адрес MAIN/);
   });
+
+  it('verifies the exact set of active parallel MAIN addresses on AUX', () => {
+    const script = buildAuxFirewallVerificationScript(['198.51.100.10', '198.51.100.11'], 443);
+    expect(script).toContain("allowed_ips=('198.51.100.10' '198.51.100.11')");
+    expect(script).toContain('allowed_count');
+    expect(script).toContain('is not allowed for every active MAIN IP');
+    expect(script).toContain('unexpected source');
+    expect(script).toContain('AUX_FIREWALL_OK');
+    expect(() => buildAuxFirewallVerificationScript(['198.51.100.10', 'bad; rm'], 443)).toThrow(/IP-адрес MAIN/);
+  });
+
+  it('synchronizes AUX UFW for multiple MAINs, adding active IPs and deleting stale rules', () => {
+    const script = buildAuxFirewallSyncScript(['198.51.100.10', '198.51.100.11'], 443);
+    expect(script).toContain("allowed_ips=('198.51.100.10' '198.51.100.11')");
+    expect(script).toContain('ufw allow from "$ip" to any port \'443\' proto tcp');
+    expect(script).toContain('ufw --force delete "$num"');
+    expect(script).toContain('AUX_FIREWALL_SYNCED=1');
+    expect(() => buildAuxFirewallSyncScript([], 443)).toThrow(/IP-адрес MAIN/);
+    expect(() => buildAuxFirewallSyncScript(['198.51.100.10'], 0)).toThrow(/Порт AUX/);
+  });
 });
 
 describe('MAIN Stage 3 firewall and E2E builders', () => {
@@ -585,7 +606,7 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
       intervalSec: 60,
     });
     expect(JSON.parse(config).candidates).toContain('www.microsoft.com');
-    expect(JSON.parse(config).agentVersion).toBe(12);
+    expect(JSON.parse(config).agentVersion).toBe(13);
     expect(JSON.parse(config)).toMatchObject({
       auxHost: '138.249.0.38',
       auxPort: 443,
@@ -762,6 +783,21 @@ echo CASCADE_AGENT_STATE_END`);
     expect(authLine).toContain(`cascade-cover-auto-${cascadeId}`);
     expect(setup).toContain(`/root/.ssh/authorized_keys`);
     expect(setup).toContain('CASCADE_AUX_AGENT_SETUP=1');
+    expect(setup).toContain('marker not in item.split()');
+    const parallelSetup = buildCoverAutoAuxSetupScript({
+      cascadeId,
+      agentId: `${cascadeId}-parallel`,
+      publicKey: `ssh-ed25519 ${'B'.repeat(68)}`,
+      helperScript: helper,
+    });
+    expect(parallelSetup).toContain(`cascade-cover-auto-${cascadeId}-parallel`);
+    expect(helper).toContain('get-shared-target');
+    expect(helper).toContain('set-shared-target');
+    expect(helper).toContain('shared-cover-target');
+    const generatedAgent = buildCoverAutoAgentScript();
+    expect(generatedAgent).toContain('aux_get_shared_target');
+    expect(generatedAgent).toContain('aux_set_shared_target');
+    expect(generatedAgent).toContain('shared cover target sync');
     expect(() => buildCoverAutoAuxSetupScript({ cascadeId: 'bad id; rm -rf /', publicKey: `ssh-ed25519 ${'A'.repeat(68)}`, helperScript: helper })).toThrow(/ID каскада/);
     expect(() => buildCoverAutoAuxSetupScript({ cascadeId, publicKey: 'not-a-key', helperScript: helper })).toThrow(/публичный ключ/);
 
@@ -769,6 +805,10 @@ echo CASCADE_AGENT_STATE_END`);
     expect(cleanup).toContain('CASCADE_AUX_AGENT_CLEANED=1');
     expect(cleanup).toContain(`cascade-cover-auto-${cascadeId}`);
     expect(cleanup).toContain('rm -f /root/.cascade-manager/cover-auto/aux-control.py');
+    expect(cleanup).toContain('other_agents');
+    expect(cleanup).toContain('marker not in line.split()');
+    const parallelCleanup = buildCoverAutoAuxCleanupScript(cascadeId, `${cascadeId}-parallel`);
+    expect(parallelCleanup).toContain(`cascade-cover-auto-${cascadeId}-parallel`);
   });
 
   it('changes only the Reality cover target while keeping the client SNI and keys', () => {

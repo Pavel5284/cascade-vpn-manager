@@ -110,12 +110,21 @@ export function registerIpc(
   });
   handle('profiles:remove', (_event, raw) => profiles.remove(profileIdSchema.parse(raw).id));
 
-  handle('servers:list', () => servers.list());
+  handle('servers:list', async () => {
+    const list = servers.list();
+    const connected = new Set(await deploy.connectedParallelMainIds().catch(() => [] as string[]));
+    return list.map((server) => (
+      server.role === 'main-parallel'
+        ? { ...server, parallelConnected: connected.has(server.id) }
+        : server
+    ));
+  });
   handle('servers:save', async (_event, raw) => {
     const standbyBefore = eligibleStandbySignature();
     const record = await servers.save(serverDraftSchema.parse(raw));
     const cascade = store.getCascade();
     if (cascade?.mainServerId === record.id) await deploy.syncClientShareAddress(record.publicHost);
+    else if (record.role === 'main-parallel') await deploy.syncClientShareAddress(record.publicHost, record.id);
     if (eligibleStandbySignature() !== standbyBefore && store.getSettings().serverSideCoverAuto) {
       await deploy.syncCoverAutoAgent();
     }
@@ -126,6 +135,9 @@ export function registerIpc(
     const standbyBefore = eligibleStandbySignature();
     const cascade = store.getCascade();
     const server = store.getServer(id);
+    if (cascade && server && server.role === 'main-parallel') {
+      await deploy.detachParallelMain(id);
+    }
     if (
       cascade &&
       server &&
@@ -172,6 +184,7 @@ export function registerIpc(
     const record = servers.setPublicHost(value.id, value.publicHost);
     const cascade = store.getCascade();
     if (cascade?.mainServerId === record.id) await deploy.syncClientShareAddress(record.publicHost);
+    else if (record.role === 'main-parallel') await deploy.syncClientShareAddress(record.publicHost, record.id);
     return record;
   });
 
@@ -276,6 +289,20 @@ export function registerIpc(
       .parse(raw);
     return deploy.replaceMainServer(value.newMainId, value.runHardening);
   });
+  handle('deploy:parallelMain', async (_event, raw) => {
+    const value = z
+      .object({ serverId: z.string().uuid(), runHardening: z.boolean().default(true) })
+      .parse(raw);
+    return deploy.deployParallelMain(value.serverId, value.runHardening);
+  });
+  handle('deploy:syncParallelMainClients', async (_event, raw) => {
+    const value = z.object({ serverId: z.string().uuid() }).parse(raw);
+    return deploy.syncParallelMainClients(value.serverId);
+  });
+  handle('deploy:parallelMainInfo', async (_event, raw) => {
+    const value = z.object({ serverId: z.string().uuid() }).parse(raw);
+    return deploy.getParallelMainDeployInfo(value.serverId);
+  });
   handle('deploy:precheckAux', async (_event, raw) => {
     const value = z.object({ newAuxId: z.string().uuid() }).parse(raw);
     return deploy.precheckAuxReplacement(value.newAuxId);
@@ -306,7 +333,10 @@ export function registerIpc(
       if (paused) await deploy.resumeCoverAutoAgent();
     }
   });
-  handle('deploy:exposePanel', async () => deploy.exposeMainPanel());
+  handle('deploy:exposePanel', async (_event, raw) => {
+    const value = z.object({ mainId: z.string().uuid().optional() }).parse(raw ?? {});
+    return deploy.exposeMainPanel(value.mainId);
+  });
 
   handle('monitor:tcp', async (_event, host, port) => {
     const args = pingSchema.parse({ host, port });
@@ -316,9 +346,11 @@ export function registerIpc(
   });
   handle('monitor:pingNow', async () => {
     const all = store.listServers();
-    const main = all.find((s) => s.role === 'main');
+    const cascade = store.getCascade();
+    const main = all.find((s) => s.id === cascade?.mainServerId) ?? all.find((s) => s.role === 'main');
     const aux = all.find((s) => s.role === 'aux');
-    return monitor.pingNow(main, aux);
+    const extraMains = all.filter((s) => s.role === 'main-parallel' && s.status !== 'retired');
+    return monitor.pingNow(main, aux, extraMains);
   });
   handle('monitor:serverMetrics', async () => monitor.serverMetricsBatch());
   handle('monitor:linkSpeed', async () => monitor.linkThroughput());

@@ -9,16 +9,28 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-export function buildAuxFirewallVerificationScript(mainIp: string, auxPort: number): string {
+function normalizeMainIps(mainIps: string | string[]): string[] {
+  const raw = Array.isArray(mainIps) ? mainIps : [mainIps];
+  const ips = [...new Set(raw.map((ip) => ip.trim()).filter(Boolean))];
+  if (!ips.length) throw new Error('Не задан IP-адрес MAIN для проверки firewall AUX.');
+  for (const ip of ips) {
+    if (!/^[0-9a-fA-F:.]+$/.test(ip)) throw new Error('Некорректный IP-адрес MAIN для проверки firewall AUX.');
+  }
+  return ips;
+}
+
+export function buildAuxFirewallVerificationScript(mainIps: string | string[], auxPort: number): string {
   if (!Number.isInteger(auxPort) || auxPort < 1 || auxPort > 65535) {
     throw new Error('Порт AUX должен быть целым числом от 1 до 65535.');
   }
-  if (!mainIp.trim()) throw new Error('Не задан IP-адрес MAIN для проверки firewall AUX.');
+  const ips = normalizeMainIps(mainIps);
+  // Keep the single-MAIN script byte-compatible with earlier releases and
+  // their diagnostics. Multi-MAIN mode verifies the exact set of allowed IPs.
+  if (ips.length === 1) {
+    const quotedMainIp = shellQuote(ips[0]!);
+    const quotedPort = shellQuote(String(auxPort));
 
-  const quotedMainIp = shellQuote(mainIp);
-  const quotedPort = shellQuote(String(auxPort));
-
-  return `set -Eeuo pipefail
+    return `set -Eeuo pipefail
 status="$(ufw status verbose)"
 grep -q '^Status: active' <<< "$status"
 grep -Eq '^Default: deny \\(incoming\\)' <<< "$status"
@@ -27,6 +39,35 @@ restricted="$(grep -F ${quotedMainIp} <<< "$port_rules" | grep -F 'ALLOW IN' || 
 [[ -n "$restricted" ]] || { echo 'AUX VPN port is not restricted to MAIN IP' >&2; printf '%s\\n' "$port_rules" >&2; exit 54; }
 broad="$(grep -F 'ALLOW IN' <<< "$port_rules" | grep -vF ${quotedMainIp} || true)"
 [[ -z "$broad" ]] || { echo 'AUX VPN port also has a broader ALLOW rule' >&2; printf '%s\\n' "$broad" >&2; exit 55; }
+printf 'AUX_FIREWALL_OK\\n'
+`;
+  }
+
+  const quotedPort = shellQuote(String(auxPort));
+  const allowedArray = ips.map(shellQuote).join(' ');
+  return `set -Eeuo pipefail
+status="$(ufw status verbose)"
+grep -q '^Status: active' <<< "$status"
+grep -Eq '^Default: deny \\(incoming\\)' <<< "$status"
+port_rules="$(awk -v port=${quotedPort} '$1 == port || $1 == port "/tcp" || $1 == port "/udp" { print }' <<< "$status")"
+allowed_ips=(${allowedArray})
+allowed_count=0
+for ip in "\${allowed_ips[@]}"; do
+  if grep -F -- "$ip" <<< "$port_rules" | grep -Fq 'ALLOW IN'; then
+    allowed_count=$((allowed_count + 1))
+  fi
+done
+[[ "$allowed_count" -eq "\${#allowed_ips[@]}" ]] || { echo 'AUX VPN port is not allowed for every active MAIN IP' >&2; printf '%s\\n' "$port_rules" >&2; exit 54; }
+unexpected="$(
+  grep -F 'ALLOW IN' <<< "$port_rules" | while IFS= read -r line; do
+    keep=0
+    for ip in "\${allowed_ips[@]}"; do
+      if [[ "$line" == *"$ip"* ]]; then keep=1; break; fi
+    done
+    if [[ "$keep" -eq 0 ]]; then printf '%s\\n' "$line"; fi
+  done
+)"
+[[ -z "$unexpected" ]] || { echo 'AUX VPN port also has an ALLOW rule for an unexpected source' >&2; printf '%s\\n' "$unexpected" >&2; exit 55; }
 printf 'AUX_FIREWALL_OK\\n'
 `;
 }
@@ -48,6 +89,41 @@ status="$(ufw status verbose)"
 rule="$(awk -v port='${port}' '$1 == port || $1 == port "/tcp" { print }' <<< "$status" | grep -F ${quotedIp} || true)"
 [[ -n "$rule" ]] || { echo 'AUX: new MAIN allow rule was not created' >&2; exit 61; }
 echo 'AUX_FIREWALL_ALLOWED=1'
+`;
+}
+
+/**
+ * Make the AUX VPN-port allow list exactly match the active MAIN pool:
+ * add missing rules first, then delete stale or broader ALLOW IN rules for
+ * the same port. Used for parallel MAINs and when one is detached.
+ */
+export function buildAuxFirewallSyncScript(mainIps: string | string[], auxPort: number): string {
+  if (!Number.isInteger(auxPort) || auxPort < 1 || auxPort > 65535) {
+    throw new Error('Порт AUX должен быть целым числом от 1 до 65535.');
+  }
+  const port = String(auxPort);
+  const allowedArray = normalizeMainIps(mainIps).map(shellQuote).join(' ');
+  return `set -Eeuo pipefail
+status="$(ufw status verbose)"
+grep -q '^Status: active' <<< "$status"
+grep -Eq '^Default: deny \\(incoming\\)' <<< "$status"
+allowed_ips=(${allowedArray})
+for ip in "\${allowed_ips[@]}"; do
+  ufw allow from "$ip" to any port '${port}' proto tcp comment 'Cascade MAIN to AUX' >/dev/null
+done
+mapfile -t rule_lines < <(ufw status numbered | grep -E "^[[:space:]]*\\[[[:space:]]*[0-9]+\\][[:space:]]+${port}(/tcp|/udp)?([[:space:]]|$).*ALLOW IN" || true)
+for ((idx=\${#rule_lines[@]}-1; idx>=0; idx--)); do
+  line="\${rule_lines[idx]}"
+  keep=0
+  for ip in "\${allowed_ips[@]}"; do
+    if [[ "$line" == *"$ip"* ]]; then keep=1; break; fi
+  done
+  if [[ "$keep" -eq 0 ]]; then
+    num="$(sed -E 's/^[[:space:]]*\\[[[:space:]]*([0-9]+)\\].*/\\1/' <<< "$line")"
+    ufw --force delete "$num" >/dev/null
+  fi
+done
+echo 'AUX_FIREWALL_SYNCED=1'
 `;
 }
 

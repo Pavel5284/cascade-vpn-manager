@@ -3,7 +3,6 @@ import type {
   AuxDeployState,
   CascadeRecord,
   ServerHealthReport,
-  ServerRecord,
   SniProbeResult,
   Stage3DeployState,
 } from '@shared/types';
@@ -39,11 +38,28 @@ export class AutoRecoveryService {
   async recover(health: ServerHealthReport): Promise<string | undefined> {
     const settings = this.store.getSettings();
     if (settings.serverSideCoverAuto || !settings.autoCoverTarget) return undefined;
-    if (!health.clientFlow || health.clientFlow.ok) return undefined;
     const cascade = this.store.getCascade();
     if (!cascade) return undefined;
     const main = this.store.getServer(cascade.mainServerId);
     if (!main || main.role !== 'main' || !main.hostKeyFingerprint) return undefined;
+    const mains = health.mains?.length
+      ? health.mains.map((row) => ({
+          serverId: row.serverId,
+          host: row.host,
+          primary: row.primary,
+          flow: row.flow,
+          clientFlow: row.clientFlow,
+        }))
+      : [{
+          serverId: main.id,
+          host: main.host,
+          primary: true,
+          flow: health.flow,
+          clientFlow: health.clientFlow,
+        }];
+    if (!mains.some((row) => (row.clientFlow && !row.clientFlow.ok) || (row.flow && !row.flow.ok))) {
+      return undefined;
+    }
 
     if (this.inFlight.has(cascade.id)) return undefined;
     const now = Date.now();
@@ -52,7 +68,7 @@ export class AutoRecoveryService {
     this.inFlight.add(cascade.id);
     this.lastAttempt.set(cascade.id, now);
     try {
-      return await this.recoverUnlocked(health, cascade, main, settings);
+      return await this.recoverUnlocked(health, cascade, settings, mains);
     } finally {
       this.inFlight.delete(cascade.id);
     }
@@ -61,37 +77,64 @@ export class AutoRecoveryService {
   private async recoverUnlocked(
     health: ServerHealthReport,
     cascade: CascadeRecord,
-    main: ServerRecord,
     settings: AppSettings,
+    mains: Array<{
+      serverId: string;
+      host: string;
+      primary: boolean;
+      flow?: ServerHealthReport['flow'];
+      clientFlow?: ServerHealthReport['clientFlow'];
+    }>,
   ): Promise<string | undefined> {
     const current = (cascade.settings.clientCoverTarget ?? cascade.settings.clientSni).trim().toLowerCase();
-    let mainTargetOk = false;
-    try {
-      mainTargetOk = (await this.deps.probe(main.id, current)).ok;
-    } catch {
-      // A failed probe of the current target is exactly the case we want to recover.
+    const targetFailures: Array<{ host: string; detail: string }> = [];
+    for (const row of mains) {
+      try {
+        const probe = await this.deps.probe(row.serverId, current);
+        if (!probe.ok) targetFailures.push({ host: row.host, detail: probe.message });
+      } catch (error) {
+        // A failed probe of the current target is exactly the case we want to recover.
+        targetFailures.push({ host: row.host, detail: errorText(error) });
+      }
     }
 
-    if (!mainTargetOk) {
+    if (targetFailures.length) {
       const candidates = resolveCoverTargetCandidates(cascade.settings).filter((item) => item !== current);
       for (const candidate of candidates) {
+        let allOk = true;
+        let failedHost = '';
+        for (const row of mains) {
+          try {
+            const probe = await this.deps.probe(row.serverId, candidate);
+            if (!probe.ok) {
+              allOk = false;
+              failedHost = `${row.host}: ${probe.message}`;
+              break;
+            }
+          } catch (error) {
+            allOk = false;
+            failedHost = `${row.host}: ${errorText(error)}`;
+            break;
+          }
+        }
+        if (!allOk) continue;
         try {
-          const probe = await this.deps.probe(main.id, candidate);
-          if (!probe.ok) continue;
           const result = await this.deps.applyCoverTarget(candidate);
+          const hosts = mains.map((row) => row.host).join(', ');
           this.store.addEvent('success', 'Авто-восстановление каскада',
-            `Reality target на MAIN недоступен (${current}); автоматически выбран ${result.target}. SNI клиента ${result.sni}, ключи и ссылка не изменены.`);
-          return `Cover target автоматически заменён: ${current} → ${result.target}. Клиентам обновлять конфиг не нужно.`;
+            `Reality target ${current} недоступен (${targetFailures.map((item) => item.host).join(', ')}); автоматически выбран ${result.target} и применён на всех MAIN (${hosts}). SNI клиента ${result.sni}, ключи и ссылка не изменены.`);
+          return `Cover target автоматически заменён на всех MAIN: ${current} → ${result.target}. Клиентам обновлять конфиг не нужно.`;
         } catch {
           // Candidate could not be applied; try the next one.
         }
       }
+      const failedHosts = targetFailures.map((item) => item.host).join(', ');
       this.store.addEvent('warning', 'Авто-восстановление каскада',
-        `E2E не прошёл, target ${current} недоступен с MAIN, ни один кандидат не подошёл. Cover target оставлен без изменений.`);
-      return `Авто-подбор cover target: ${current} недоступен, подходящий кандидат не найден.`;
+        `E2E не прошёл, target ${current} недоступен (${failedHosts}), ни один общий кандидат не подошёл для всех MAIN. Cover target оставлен без изменений.`);
+      return `Авто-подбор cover target: ${current} недоступен на ${failedHosts}, общий рабочий кандидат не найден.`;
     }
 
-    // The MAIN cover target is reachable, so the failing leg may be MAIN → AUX.
+    // Every MAIN can reach the cover target, so the failing leg may be MAIN → AUX.
     const aux = this.store.getServer(cascade.auxServerId);
     if (!aux || aux.role !== 'aux' || !aux.hostKeyFingerprint) return undefined;
     const currentAux = (cascade.settings.auxSni || '').trim().toLowerCase();
@@ -116,8 +159,8 @@ export class AutoRecoveryService {
           if (!probe.ok) continue;
           await this.deps.applyAuxSni(candidate);
           this.store.addEvent('success', 'Авто-восстановление каскада',
-            `SNI связки MAIN → AUX недоступен с AUX (${currentAux}); автоматически выбран ${candidate}. AUX inbound и outbound MAIN обновлены, SNI клиента не изменён.`);
-          return `SNI AUX автоматически заменён: ${currentAux} → ${candidate}. Клиентам обновлять конфиг не нужно.`;
+            `SNI связки MAIN → AUX недоступен с AUX (${currentAux}); автоматически выбран ${candidate}. AUX inbound и outbound всех MAIN обновлены, SNI клиента не изменён.`);
+          return `SNI AUX автоматически заменён на AUX и всех MAIN: ${currentAux} → ${candidate}. Клиентам обновлять конфиг не нужно.`;
         } catch {
           // Candidate could not be applied; try the next one.
         }
@@ -134,6 +177,12 @@ export class AutoRecoveryService {
       return auxDown
         ? `Активный AUX ${aux.host} недоступен, автоматическое переключение на резервный AUX отключено.`
         : `Авто-подбор SNI AUX: ${currentAux} недоступен, подходящий кандидат не найден.`;
+    }
+
+    if (mains.length > 1) {
+      const message = `E2E не прошёл, ${reason}. Автоматическая замена AUX в режиме нескольких MAIN не поддерживается: сначала отключите параллельные MAIN.`;
+      this.store.addEvent('warning', 'Авто-восстановление каскада', message);
+      return `${message} Настройки оставлены без изменений.`;
     }
 
     if (cascade.status !== 'ready') {

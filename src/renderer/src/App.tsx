@@ -150,6 +150,7 @@ export default function App() {
   const [showReplaceMain, setShowReplaceMain] = useState(false);
   const [replaceMainId, setReplaceMainId] = useState('');
   const [replaceMainHardening, setReplaceMainHardening] = useState(true);
+  const [parallelMainServer, setParallelMainServer] = useState<ServerRecord | null>(null);
   const [showReplaceAux, setShowReplaceAux] = useState(false);
   const [replaceAuxId, setReplaceAuxId] = useState('');
   const [auxPrecheck, setAuxPrecheck] = useState<AuxPrecheckReport | null>(null);
@@ -443,6 +444,47 @@ export default function App() {
     } catch (error) {
       await refresh().catch(() => undefined);
       notify('error', errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function connectParallelMain() {
+    if (!parallelMainServer) return;
+    const target = parallelMainServer;
+    setBusy(true);
+    try {
+      const result = await window.cascade.deploy.parallelMain(target.id, true);
+      setParallelMainServer(null);
+      await refresh();
+      if (result.warning) {
+        notify('warning', `Параллельный MAIN ${target.host} подключён к AUX, но ${result.warning}`);
+      } else {
+        notify(
+          'success',
+          `Параллельный MAIN ${target.host} подключён к общему AUX. Клиентские ключи, UUID, shortId и AUX не изменены.`,
+        );
+      }
+    } catch (error) {
+      await refresh().catch(() => undefined);
+      notify('error', errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function syncParallelMain(server: ServerRecord) {
+    setBusy(true);
+    try {
+      const result = await window.cascade.deploy.syncParallelMainClients(server.id);
+      await refresh();
+      notify(
+        'success',
+        `Список клиентов синхронизирован на параллельный MAIN ${server.host}: ${result.syncedClients}.`,
+      );
+    } catch (error) {
+      notify('error', errorText(error));
+      await refresh().catch(() => undefined);
     } finally {
       setBusy(false);
     }
@@ -976,7 +1018,7 @@ export default function App() {
       await refresh();
       notify(
         'success',
-        `Агент авто-замены установлен на MAIN. Интервал ${intervalSec} с, приложение может быть закрыто.`,
+        `Агент авто-замены установлен на все активные MAIN. Интервал ${intervalSec} с, приложение может быть закрыто.`,
       );
     } catch (error) {
       notify('error', errorText(error));
@@ -1388,6 +1430,16 @@ export default function App() {
                   setAuxPrecheck(null);
                   setShowReplaceAux(true);
                 }}
+                canDeployParallel={Boolean(
+                  cascade &&
+                  cascade.status === 'ready' &&
+                  mainServer?.role === 'main' &&
+                  auxServer?.status === 'ready',
+                )}
+                onDeployParallel={(server) => {
+                  setParallelMainServer(server);
+                }}
+                onSyncParallel={(server) => void syncParallelMain(server)}
                 onAdd={() => {
                   setServerDraft(initialDraft);
                   setHostInspection(null);
@@ -1466,7 +1518,7 @@ export default function App() {
               />
             )}
             {page === 'clients' && (
-              <ClientsPage cascade={cascade} mainServer={mainServer} deployInfo={deployInfo} />
+              <ClientsPage cascade={cascade} servers={servers} mainServer={mainServer} deployInfo={deployInfo} />
             )}
             {page === 'security' && (
               <SecurityPage
@@ -1539,9 +1591,16 @@ export default function App() {
                   }
                 >
                   <option value="main">MAIN — главный</option>
+                  <option value="main-parallel">MAIN — параллельный (общий AUX)</option>
                   <option value="aux">AUX — выходной</option>
                   <option value="aux-standby">Резервный AUX</option>
                 </SelectField>
+                {serverDraft.role === 'main-parallel' && (
+                  <Notice severity="info">
+                    Сервер станет вторым активным MAIN и будет использовать те же клиентские ключи, UUID, shortId и
+                    общий AUX. После подтверждения SSH host key нажмите «Подключить к AUX» на странице «Серверы».
+                  </Notice>
+                )}
                 <Field
                   label="IP-адрес или домен для SSH"
                   required
@@ -1677,6 +1736,57 @@ export default function App() {
                 onClick={() => void savePublicHost()}
               >
                 Сохранить домен
+              </ActionButton>
+            </Stack>
+          </Stack>
+        </Modal>
+      )}
+
+      {parallelMainServer && (
+        <Modal
+          title="Подключить параллельный MAIN"
+          subtitle="Второй активный MAIN будет работать параллельно с основным через тот же AUX."
+          onClose={() => setParallelMainServer(null)}
+        >
+          <Stack spacing={2}>
+            <Paper variant="outlined" sx={{ p: 2 }}>
+              <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+                {parallelMainServer.label}
+              </Typography>
+              <Typography variant="body2" color="text.secondary">
+                {parallelMainServer.host}
+                {parallelMainServer.publicHost ? ` · клиентам: ${parallelMainServer.publicHost}` : ''}
+              </Typography>
+            </Paper>
+            <Notice severity="info">
+              Клиентские ключи, UUID, Reality-ключи, shortId, SNI и AUX сохраняются. Новый MAIN получит собственные
+              учётные данные панели 3x-ui. Firewall AUX разрешит VPN-порт с IP обоих MAIN. Клиентские ссылки продолжат
+              работать через оба MAIN, если используют общий домен с двумя A-записями; иначе можно использовать две
+              ссылки с одинаковыми ключами.
+            </Notice>
+            {settings.serverSideCoverAuto && (
+              <Notice severity="warning">
+                Серверный агент уже установлен. Чтобы подключить новый MAIN к общему агенту, сначала удалите агент в
+                разделе «Настройки», подключите параллельный MAIN и установите агент заново — обновлённый агент
+                установится на все активные MAIN и будет синхронизировать SNI между ними.
+              </Notice>
+            )}
+            <Notice severity="info">
+              Новый MAIN пройдёт Preflight, харденинг, установку 3x-ui и Xray, после чего будут проверены firewall AUX
+              и сквозной клиентский E2E через общий AUX.
+            </Notice>
+            <Stack direction="row" spacing={1} sx={{ justifyContent: 'flex-end' }}>
+              <Button variant="outlined" onClick={() => setParallelMainServer(null)}>
+                Отмена
+              </Button>
+              <ActionButton
+                variant="contained"
+                action="parallel-main-connect"
+                startIcon={<ArrowRight size={16} />}
+                onClick={() => void connectParallelMain()}
+                disabled={busy || settings.serverSideCoverAuto}
+              >
+                Подключить и развернуть
               </ActionButton>
             </Stack>
           </Stack>

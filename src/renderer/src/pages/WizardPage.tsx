@@ -231,6 +231,7 @@ export function WizardPage({
 
   const mainOptions = servers.filter((s) => s.role === 'main');
   const auxOptions = servers.filter((s) => s.role === 'aux');
+  const parallelMains = servers.filter((s) => s.role === 'main-parallel');
   const canSave = Boolean(mainId && auxId && mainId !== auxId);
   const savedSettingsMatch = Boolean(cascade && JSON.stringify(form) === JSON.stringify(cascade.settings));
   const savedSelectionMatch = Boolean(
@@ -405,7 +406,7 @@ export function WizardPage({
       <PageHeading
         eyebrow="Мастер настройки"
         title="Мастер каскада"
-        description={`Профиль: ${profileName ?? 'не выбран'}. Один MAIN принимает клиентские подключения, AUX становится внешним выходом.`}
+        description={`Профиль: ${profileName ?? 'не выбран'}. Основной и параллельные MAIN принимают клиентские подключения, AUX становится общим внешним выходом.`}
         actions={
           <Stack direction="row" spacing={1} useFlexGap sx={{ flexWrap: 'wrap' }}>
             <Chip size="small" color="primary" label="01 · Серверы" />
@@ -505,6 +506,35 @@ export function WizardPage({
                 </Button>
               </Stack>
             </SectionCard>
+
+            {parallelMains.length > 0 && (
+              <SectionCard
+                title="Параллельные MAIN"
+                subtitle="Работают одновременно с основным MAIN через тот же AUX. Порты, SNI, cover target и правила маршрутизации общие для всего каскада."
+              >
+                <Stack spacing={1}>
+                  {parallelMains.map((server) => (
+                    <Paper key={server.id} variant="outlined" sx={{ p: 1.5 }}>
+                      <Stack direction={{ xs: 'column', sm: 'row' }} spacing={1} sx={{ alignItems: { xs: 'flex-start', sm: 'center' }, justifyContent: 'space-between' }}>
+                        <Box>
+                          <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
+                            {server.label} — {server.host}
+                          </Typography>
+                          <Typography variant="caption" color="text.secondary">
+                            SSH {server.host}:{server.sshPort} · {server.publicHost ? `домен клиентов ${server.publicHost}` : 'без публичного домена'} · SNI/cover target общие
+                          </Typography>
+                        </Box>
+                        <StatusChip tone={server.parallelConnected ? 'green' : 'yellow'} label={server.parallelConnected ? 'Подключён к AUX' : 'Не подключён'} />
+                      </Stack>
+                    </Paper>
+                  ))}
+                </Stack>
+                <Typography variant="caption" color="text.secondary" component="div" sx={{ mt: 1.5 }}>
+                  Подключение, смена публичного домена и синхронизация клиентов выполняются на странице «Серверы».
+                  В мастере настраиваются только общие для всех MAIN параметры.
+                </Typography>
+              </SectionCard>
+            )}
 
             <SectionCard
               title="Параметры подключения"

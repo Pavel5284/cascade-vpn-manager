@@ -1,4 +1,4 @@
-export type ServerRole = 'main' | 'aux' | 'aux-standby' | 'retired';
+export type ServerRole = 'main' | 'main-parallel' | 'aux' | 'aux-standby' | 'retired';
 export type ServerStatus = 'new' | 'provisioning' | 'ready' | 'degraded' | 'down' | 'retired';
 export type PageId =
   'dashboard' | 'servers' | 'wizard' | 'routing' | 'monitor' | 'clients' | 'security' | 'logs' | 'settings';
@@ -63,6 +63,8 @@ export interface ServerRecord {
   lastSeenAt?: number;
   lastError?: string;
   hasPassword: boolean;
+  /** Set by servers:list for a parallel MAIN that completed Stage 2/3 and is attached to AUX. */
+  parallelConnected?: boolean;
 }
 
 export interface ServerDraft {
@@ -123,6 +125,8 @@ export interface PingResult {
   target: string;
   kind: 'icmp' | 'tcp' | 'ssh' | 'reality-handshake' | 'client-e2e';
   ok: boolean;
+  /** Remote check was not executed because its prerequisite (usually SSH) failed. */
+  skipped?: boolean;
   rttMs?: number;
   lossPct?: number;
   detail: string;
@@ -342,6 +346,18 @@ export interface ManagedClientStats {
   events: ClientUsageEvent[];
 }
 
+export interface ClientEndpoint {
+  serverId: string;
+  label: string;
+  /** Host used in the VLESS link: public domain or server IP. */
+  host: string;
+  /** Actual SSH/server address for display. */
+  sshHost: string;
+  role: 'main' | 'main-parallel';
+  port: number;
+  link: string;
+}
+
 export interface ManagedClientDetails extends ManagedClientSummary {
   publicKey: string;
   shortId: string;
@@ -349,6 +365,8 @@ export interface ManagedClientDetails extends ManagedClientSummary {
   clientPort: number;
   host: string;
   link: string;
+  /** One link per active MAIN (primary and connected parallel MAINs), with the same credentials. */
+  endpoints?: ClientEndpoint[];
 }
 
 export interface ManagedClientPatch {
@@ -383,10 +401,28 @@ export interface ServerHealthReport {
   servers: ServerMetrics[];
   flow?: PingResult;
   clientFlow?: PingResult;
+  /** Per-MAIN data-path checks. Contains the primary MAIN and every connected parallel MAIN. */
+  mains?: Array<{
+    serverId: string;
+    host: string;
+    primary: boolean;
+    flow?: PingResult;
+    clientFlow?: PingResult;
+  }>;
   recoveryNote?: string;
   ok: boolean;
   verdict: string;
   checkedAt: number;
+}
+
+export interface ParallelMainDeployResult {
+  serverId: string;
+  host: string;
+  publicHost?: string;
+  main: MainDeployState;
+  stage3: Stage3DeployState;
+  info: DeployInfo;
+  warning?: string;
 }
 
 /** One server's interface counters sampled over a short passive window. */

@@ -4,7 +4,7 @@
   diskDeviceGb: number;
   rootFilesystemGiB: number;
   /** Low-memory exception is deliberately restricted to the active AUX node. */
-  role?: 'main' | 'aux' | 'aux-standby' | 'retired';
+  role?: 'main' | 'main-parallel' | 'aux' | 'aux-standby' | 'retired';
   swapMiB?: number;
 }
 

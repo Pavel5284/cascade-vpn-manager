@@ -53,6 +53,7 @@ export function statusLabel(status: ServerRecord['status']) {
 export function roleLabel(role: ServerRecord['role']) {
   return {
     main: 'MAIN · Главный',
+    'main-parallel': 'MAIN · Параллельный (общий AUX)',
     aux: 'AUX · Выходной',
     'aux-standby': 'Резервный AUX',
     retired: 'Выведен',

@@ -2,16 +2,16 @@ import crypto, { randomBytes, randomUUID } from 'node:crypto';
 import { isIP } from 'node:net';
 import { lookup } from 'node:dns/promises';
 import QRCode from 'qrcode';
-import type { AuxDeployState, AuxPrecheckReport, MainDeployState, CascadeRecord, CoverAutoEvent, CoverAutoStatus, DeployInfo, DeployInspection, DeployProgress, DeployResult, ClientUsageEvent, ManagedClientDetails, ManagedClientPatch, ManagedClientStats, ManagedClientSummary, PanelAccess, Stage3DeployState, ServerRecord, SniProbeResult, SniTarget } from '@shared/types';
+import type { AuxDeployState, AuxPrecheckReport, MainDeployState, CascadeRecord, CoverAutoEvent, CoverAutoStatus, DeployInfo, DeployInspection, DeployProgress, DeployResult, ClientUsageEvent, ManagedClientDetails, ManagedClientPatch, ManagedClientStats, ManagedClientSummary, PanelAccess, ParallelMainDeployResult, Stage3DeployState, ServerRecord, SniProbeResult, SniTarget } from '@shared/types';
 import { resolveCoverTargetCandidates } from '@shared/types';
 import { Store } from './store';
 import { SecretStore } from './secretStore';
 import { SshService } from './sshService';
 import { SniScannerService } from './sniScanner';
-import { PanelApiClient, type PanelClientIpInfo, type PanelClientTraffic, type PanelInbound } from './panelApiClient';
+import { PanelApiClient, type PanelClientIpInfo, type PanelClientListRow, type PanelClientTraffic, type PanelInbound } from './panelApiClient';
 import { normalizeClientIp} from '../builders/clientIpLog';
 import { buildHardeningScript } from '../builders/hardening';
-import { buildAuxAllowNewMainScript, buildAuxFirewallVerificationScript, buildAuxRemoveStaleMainScript, buildMainClientFirewallApplyScript, buildMainClientFirewallRollbackScript, buildMainClientFirewallVerificationScript } from '../builders/ufw';
+import { buildAuxAllowNewMainScript, buildAuxFirewallSyncScript, buildAuxFirewallVerificationScript, buildAuxRemoveStaleMainScript, buildMainClientFirewallApplyScript, buildMainClientFirewallRollbackScript, buildMainClientFirewallVerificationScript } from '../builders/ufw';
 import { buildAuxXrayConfig, buildAuxConfigApplyScript, replaceAuxInboundSni, serializeXrayConfig } from '../builders/xrayAux';
 import { assertMainTemplateReady, assertManagedInboundCompatible, assertManagedInboundIdentityCompatible, buildAuxOutbound, buildClientInbound, buildVisionCompatibleClientInboundUpdate, mergeMainAuxOutbound, mergeMainTemplate, replaceAuxOutboundSni, replaceManagedClientInboundSni, replaceManagedClientInboundTarget, resolveManagedClientBaselineFlow, restoreStage3DnsBaseline, verifyAssembledMainConfig, verifyManagedClientRuntimeFlow, verifyMainAuxOutbound } from '../builders/mainCascade';
 import { buildVlessShareLink } from '../builders/shareLink';
@@ -26,6 +26,20 @@ const XUI_VERSION = 'v3.12.0';
 const XUI_INSTALL_URL = 'https://raw.githubusercontent.com/MHSanaei/3x-ui/v3.12.0/install.sh';
 const XRAY_INSTALL_URL = 'https://github.com/XTLS/Xray-install/raw/main/install-release.sh';
 export const DEPLOY_SECRET_PREFIX = 'cascade-deploy-';
+
+/** Per-server snapshot ref for a parallel MAIN that shares the cascade's client/AUX keys. */
+export function parallelMainSecretRef(cascadeId: string, serverId: string): string {
+  return `${DEPLOY_SECRET_PREFIX}${cascadeId}-main-${serverId}`;
+}
+
+interface MainDeployContext {
+  cascade: CascadeRecord;
+  main: ServerRecord;
+  aux: ServerRecord;
+  ref: string;
+  snapshot: DeploymentSecrets;
+  primary: boolean;
+}
 
 export interface DeploymentSecrets {
   schema: 1;
@@ -155,7 +169,7 @@ export class DeployService {
   async probeSni(serverId: string, rawSni: string): Promise<SniProbeResult> {
     const sni = sniHostnameSchema.parse(rawSni).toLowerCase();
     const server = this.requireServer(serverId);
-    if (server.role !== 'main' && server.role !== 'aux' && server.role !== 'aux-standby') {
+    if (server.role !== 'main' && server.role !== 'main-parallel' && server.role !== 'aux' && server.role !== 'aux-standby') {
       throw new Error('SNI можно проверять только с сервера MAIN, AUX или резервного AUX.');
     }
     if (!server.hostKeyFingerprint) throw new Error(`Сначала подтвердите SSH host key сервера ${server.label}.`);
@@ -171,7 +185,7 @@ export class DeployService {
   /** Validate a list of SNI candidates from one server; used by the setup wizard. */
   async probeSniBatch(serverId: string, domains: string[], onProgress?: (done: number, total: number, domain: string, ok: boolean) => void): Promise<SniProbeResult[]> {
     const server = this.requireServer(serverId);
-    if (server.role !== 'main' && server.role !== 'aux' && server.role !== 'aux-standby') throw new Error('Проверка SNI доступна только для MAIN, AUX или резервного AUX.');
+    if (server.role !== 'main' && server.role !== 'main-parallel' && server.role !== 'aux' && server.role !== 'aux-standby') throw new Error('Проверка SNI доступна только для MAIN, AUX или резервного AUX.');
     const total = domains.length;
     const results: SniProbeResult[] = [];
     for (let index = 0; index < domains.length; index += 1) {
@@ -312,34 +326,58 @@ export class DeployService {
     const aux = this.requireServer(cascade.auxServerId);
     if (main.role !== 'main' || aux.role !== 'aux') throw new Error('Роли серверов каскада не соответствуют MAIN/AUX.');
 
-    const probeServer = target === 'client' ? main : aux;
-    const probe = await this.probeSni(probeServer.id, sni);
-    if (!probe.ok) throw new Error(`SNI не применён. ${probe.message}`);
-
-    const secretRef = `${DEPLOY_SECRET_PREFIX}${cascade.id}`;
-    const rawSnapshot = await this.secrets.get(secretRef);
-    let snapshot: DeploymentSecrets | undefined;
-    if (rawSnapshot) {
-      try {
-        const parsed = JSON.parse(rawSnapshot) as DeploymentSecrets;
-        if (parsed.schema !== 1 || parsed.cascadeId !== cascade.id || parsed.mainServerId !== main.id || parsed.auxServerId !== aux.id) {
-          throwError('Сохранённый снапшот развёртывания не соответствует текущей паре MAIN/AUX.');
+    const contexts = await this.activeMainContexts(cascade);
+    const primaryContext = contexts.find((ctx) => ctx.primary);
+    const snapshot = primaryContext?.snapshot;
+    const parallelMains = contexts.filter((ctx) => !ctx.primary).map((ctx) => ctx.main);
+    if (target === 'client') {
+      for (const server of [main, ...parallelMains]) {
+        const probe = await this.probeSni(server.id, sni);
+        if (!probe.ok) {
+          throw new Error(`SNI не применён${server.id !== main.id ? ` (${server.label})` : ''}. ${probe.message}`);
         }
-        snapshot = parsed;
-      } catch (error) {
-        throw new Error(`Не удалось безопасно прочитать снапшот развёртывания: ${safeError(error)}`);
       }
+    } else {
+      const probe = await this.probeSni(aux.id, sni);
+      if (!probe.ok) throw new Error(`SNI не применён. ${probe.message}`);
     }
 
-    const mainReady = snapshot?.mainStage?.status === 'ready' || snapshot?.deployInfo?.status === 'ready';
-    const auxReady = snapshot?.auxStage?.status === 'ready' || snapshot?.deployInfo?.status === 'ready';
+    const mainReady = primaryContext
+      ? (primaryContext.snapshot.mainStage?.status === 'ready' || primaryContext.snapshot.deployInfo?.status === 'ready')
+      : false;
+    const auxReady = primaryContext
+      ? (primaryContext.snapshot.auxStage?.status === 'ready' || primaryContext.snapshot.deployInfo?.status === 'ready')
+      : false;
     if (target === 'aux' && mainReady && !auxReady) {
       throw new Error('MAIN отмечен готовым, но AUX не подтверждён как готовый. SNI не изменён; сначала проверьте Stage 1 AUX.');
     }
-    if (target === 'client' && mainReady) {
-      if (!snapshot) throw new Error('Отсутствуют защищённые ключи приложения для обновления inbound MAIN.');
-      const panelPort = snapshot.mainStage?.panelPort ?? snapshot.deployInfo?.panelPort ?? cascade.settings.panelPort;
-      await this.applyClientInboundSni(main, panelPort, snapshot, cascade.settings.clientSni, sni, cascade.settings.clientCoverTarget);
+    const readyContexts = contexts.filter((ctx) =>
+      ctx.snapshot.mainStage?.status === 'ready' || ctx.snapshot.deployInfo?.status === 'ready'
+    );
+    if (target === 'client' && readyContexts.length) {
+      if (!contexts.length) throw new Error('Отсутствуют защищённые ключи приложения для обновления inbound MAIN.');
+      const applied: typeof readyContexts = [];
+      try {
+        for (const ctx of readyContexts) {
+          const panelPort = ctx.snapshot.mainStage?.panelPort ?? ctx.snapshot.deployInfo?.panelPort ?? cascade.settings.panelPort;
+          await this.applyClientInboundSni(ctx.main, panelPort, ctx.snapshot, cascade.settings.clientSni, sni, cascade.settings.clientCoverTarget);
+          applied.push(ctx);
+        }
+      } catch (error) {
+        const rollbackErrors: string[] = [];
+        for (const ctx of applied.reverse()) {
+          const panelPort = ctx.snapshot.mainStage?.panelPort ?? ctx.snapshot.deployInfo?.panelPort ?? cascade.settings.panelPort;
+          try {
+            await this.applyClientInboundSni(ctx.main, panelPort, ctx.snapshot, sni, cascade.settings.clientSni, cascade.settings.clientCoverTarget);
+          } catch (rollbackError) {
+            rollbackErrors.push(`${ctx.main.label}: ${safeError(rollbackError)}`);
+          }
+        }
+        if (rollbackErrors.length) {
+          throw new Error(`SNI клиента не применён на всех MAIN (${safeError(error)}); откат не подтверждён: ${rollbackErrors.join('; ')}.`);
+        }
+        throw error;
+      }
     }
 
     if (target === 'aux' && auxReady) {
@@ -349,14 +387,18 @@ export class DeployService {
       }
       const previousSni = cascade.settings.auxSni;
       const originalAuxConfig = await this.applyAuxInboundSni(aux, cascade.settings.auxPort, previousSni, sni);
+      const applied: typeof readyContexts = [];
       try {
-        if (mainReady) {
-          const panelPort = snapshot.mainStage?.panelPort ?? snapshot.deployInfo?.panelPort ?? cascade.settings.panelPort;
-          await this.applyMainAuxOutboundSni(main, aux, panelPort, snapshot, previousSni, sni);
+        for (const ctx of readyContexts) {
+          const panelPort = ctx.snapshot.mainStage?.panelPort ?? ctx.snapshot.deployInfo?.panelPort ?? cascade.settings.panelPort;
+          await this.applyMainAuxOutboundSni(ctx.main, aux, panelPort, ctx.snapshot, previousSni, sni);
+          applied.push(ctx);
         }
       } catch (mainError) {
-        // Treat the two ends of MAIN → AUX as one change: if the outbound on MAIN
-        // cannot be applied, make sure AUX is restored to the previous value too.
+        // Treat AUX and every MAIN outbound as one change. First restore AUX
+        // to the previous SNI, then roll back OUTBOUNDs already switched.
+        const rollbackErrors: string[] = [];
+        let auxRestored = true;
         const originalAuxSni = readAuxInboundSni(originalAuxConfig);
         if (originalAuxSni !== previousSni) {
           try {
@@ -365,43 +407,62 @@ export class DeployService {
               : originalAuxConfig;
             await this.restoreAuxInboundConfig(aux, cascade.settings.auxPort, rollbackConfig, previousSni);
           } catch (rollbackError) {
-            throw new Error(`MAIN не принял новое значение SNI (${safeError(mainError)}); откат AUX тоже не подтверждён (${safeError(rollbackError)}). Проверьте оба сервера, прежде чем повторять изменение.`);
+            auxRestored = false;
+            rollbackErrors.push(`AUX: ${safeError(rollbackError)}`);
           }
+        }
+        if (auxRestored) {
+          for (const ctx of applied.reverse()) {
+            const panelPort = ctx.snapshot.mainStage?.panelPort ?? ctx.snapshot.deployInfo?.panelPort ?? cascade.settings.panelPort;
+            try {
+              await this.applyMainAuxOutboundSni(ctx.main, aux, panelPort, ctx.snapshot, sni, previousSni);
+            } catch (rollbackError) {
+              rollbackErrors.push(`${ctx.main.label}: ${safeError(rollbackError)}`);
+            }
+          }
+        } else {
+          rollbackErrors.push('outbound MAIN не откатывались, пока AUX не восстановлен');
+        }
+        if (rollbackErrors.length) {
+          throw new Error(`SNI AUX не применён на всех MAIN (${safeError(mainError)}); откат не подтверждён: ${rollbackErrors.join('; ')}. Проверьте серверы, прежде чем повторять изменение.`);
         }
         throw mainError;
       }
-      if (snapshot.auxStage?.status === 'ready') {
-        snapshot.auxStage = { ...snapshot.auxStage, sni, message: `AUX готов; SNI изменён на ${sni} и проверен.` };
+      for (const ctx of contexts) {
+        if (ctx.snapshot.auxStage?.status === 'ready') {
+          ctx.snapshot.auxStage = { ...ctx.snapshot.auxStage, sni, message: `AUX готов; SNI изменён на ${sni} и проверен.` };
+        }
       }
     }
 
     const nextSettings = { ...cascade.settings, [target === 'client' ? 'clientSni' : 'auxSni']: sni };
-    if (snapshot) {
-      if (target === 'client' && snapshot.deployInfo) {
-        snapshot.deployInfo = {
-          ...snapshot.deployInfo,
+    for (const ctx of contexts) {
+      if (target === 'client' && ctx.snapshot.deployInfo) {
+        ctx.snapshot.deployInfo = {
+          ...ctx.snapshot.deployInfo,
           clientLink: buildVlessShareLink({
-            uuid: snapshot.clientUuid, host: clientHost(main), port: cascade.settings.clientPort,
-            publicKey: snapshot.clientPublicKey, shortId: snapshot.clientShortId,
+            uuid: ctx.snapshot.clientUuid, host: clientHost(ctx.main), port: cascade.settings.clientPort,
+            publicKey: ctx.snapshot.clientPublicKey, shortId: ctx.snapshot.clientShortId,
             sni, remark: 'first'
           }),
-          note: `${snapshot.deployInfo.note} SNI клиентского inbound MAIN: ${sni}.`
+          note: `${ctx.snapshot.deployInfo.note} SNI клиентского inbound MAIN: ${sni}.`
         };
-        snapshot.deployInfo.clientQr = await QRCode.toDataURL(snapshot.deployInfo.clientLink, {
+        ctx.snapshot.deployInfo.clientQr = await QRCode.toDataURL(ctx.snapshot.deployInfo.clientLink, {
           errorCorrectionLevel: 'M', margin: 1, width: 360
         });
       }
-      await this.secrets.put(JSON.stringify(snapshot), secretRef);
+      await this.secrets.put(JSON.stringify(ctx.snapshot), ctx.ref);
     }
 
-    const saved = this.store.saveCascade(main.id, aux.id, nextSettings);
+    const saved = this.store.saveCascade(cascade.mainServerId, aux.id, nextSettings);
     this.store.updateCascadeStatus(saved.id, cascade.status);
     const updated = this.store.getCascade();
     if (!updated) throw new Error('SNI применён, но не удалось перечитать сохранённые настройки каскада.');
     const side = target === 'client' ? 'клиентского inbound MAIN' : 'связки MAIN → AUX';
-    const remoteApplied = target === 'client' ? mainReady : auxReady;
+    const remoteApplied = target === 'client' ? readyContexts.length > 0 : auxReady;
+    const appliedHosts = readyContexts.length > 1 ? ` (MAIN: ${readyContexts.map((ctx) => ctx.main.host).join(', ')})` : '';
     const message = remoteApplied
-      ? `SNI ${side} изменён на ${sni}; резервные копии конфигураций сохранены.`
+      ? `SNI ${side} изменён на ${sni}${appliedHosts}; резервные копии конфигураций сохранены.`
       : `SNI ${side} сохранён: ${sni}. Серверная конфигурация будет создана с этим значением при деплое.`;
     this.store.addEvent('success', 'Изменение SNI', message);
     this.emit('sni-updated', 'success', message);
@@ -479,6 +540,25 @@ export class DeployService {
     if (cascade.settings.fallbackToMain) throw new Error('Stage 3 требует fail-closed: fallback на MAIN должен оставаться выключенным.');
 
     const snapshot = await this.getOrCreateSnapshot(cascade, main, aux);
+    return this.deployStage3WithContext({
+      cascade,
+      main,
+      aux,
+      ref: `${DEPLOY_SECRET_PREFIX}${cascade.id}`,
+      snapshot,
+      primary: true,
+    });
+  }
+
+  private async deployStage3WithContext(ctx: MainDeployContext): Promise<Stage3DeployState> {
+    const { cascade, main, aux, ref, snapshot, primary } = ctx;
+    if ((main.role !== 'main' && main.role !== 'main-parallel') || aux.role !== 'aux') {
+      throw new Error('Роли серверов каскада не соответствуют MAIN/AUX.');
+    }
+    if (!main.hostKeyFingerprint || !aux.hostKeyFingerprint) throw new Error('Для Stage 3 нужно подтвердить SSH host key обоих серверов.');
+    if (!(await this.secrets.isPersistentEncryptionAvailable())) throw new Error('Защищённое постоянное хранилище недоступно. Stage 3 остановлен до изменений.');
+    if (cascade.settings.fallbackToMain) throw new Error('Stage 3 требует fail-closed: fallback на MAIN должен оставаться выключенным.');
+
     const auxStage = snapshot.auxStage;
     const mainStage = snapshot.mainStage;
     if (!auxStage || auxStage.status !== 'ready' || auxStage.host !== aux.host || auxStage.port !== cascade.settings.auxPort || auxStage.sni !== cascade.settings.auxSni) {
@@ -524,7 +604,7 @@ export class DeployService {
         message: `${previousStage.message} Повторная read-only проверка подтвердила ${baselineLabel}; повторный запуск Stage 3 разрешён.`
       };
       snapshot.stage3 = recovered;
-      await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`).catch(() => undefined);
+      await this.secrets.put(JSON.stringify(snapshot), ref).catch(() => undefined);
       this.store.addEvent('warning', 'Stage 3: состояние MAIN проверено', recovered.message);
       this.emit('stage3-preflight', 'running', 'Подтверждено исходное состояние MAIN. Повторно выполняю Stage 3 без переустановки этапов 1 и 2.');
     }
@@ -533,11 +613,12 @@ export class DeployService {
       this.emit('stage3-verify', 'running', 'Stage 3 уже применён. Выполняю read-only проверку маршрутизации, firewall и реального Reality-подключения через AUX.');
       try {
         const mainIp = await this.resolvePeerIp(main, aux);
-        await this.verifyStage3Current(main, aux, cascade.settings, snapshot, mainIp);
+        const allowedMainIps = await this.resolveAuxAllowedMainIps(aux, mainIp, main);
+        await this.verifyStage3Current(main, aux, cascade.settings, snapshot, mainIp, allowedMainIps);
         const verifiedStage = previousStage.auxHost === aux.host ? previousStage : { ...previousStage, auxHost: aux.host };
         if (verifiedStage !== previousStage) {
           snapshot.stage3 = verifiedStage;
-          await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`);
+          await this.secrets.put(JSON.stringify(snapshot), ref);
         }
         this.emit('stage3-complete', 'success', verifiedStage.message);
         return verifiedStage;
@@ -547,8 +628,8 @@ export class DeployService {
           message: `Проверка ранее применённого Stage 3 не пройдена; серверы не изменялись. Причина: ${safeError(error)}`
         };
         snapshot.stage3 = failed;
-        await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`);
-        this.store.updateCascadeStatus(cascade.id, 'incomplete');
+        await this.secrets.put(JSON.stringify(snapshot), ref);
+        if (primary) this.store.updateCascadeStatus(cascade.id, 'incomplete');
         this.store.addEvent('warning', 'Проверка Stage 3 не пройдена', failed.message);
         this.emit('stage3-failed', 'warning', failed.message);
         throw new Error(failed.message);
@@ -568,8 +649,8 @@ export class DeployService {
     }
     try {
       snapshot.stage3 = state;
-      await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`);
-      this.store.updateCascadeStatus(cascade.id, 'deploying');
+      await this.secrets.put(JSON.stringify(snapshot), ref);
+      if (primary) this.store.updateCascadeStatus(cascade.id, 'deploying');
     } catch (error) {
       await this.releaseCoverAutoPause(main.id);
       throw error;
@@ -584,6 +665,7 @@ export class DeployService {
     const wasPreviouslyReady = previousStage?.status === 'ready' ||
       (previousStage?.status === 'incomplete' && snapshot.deployInfo?.status === 'ready');
     let mainIpAsSeenByAux = '';
+    let allowedMainIps: string[] = [];
     let actualClientTargetHost = '';
 
     try {
@@ -593,8 +675,9 @@ export class DeployService {
       this.assertPreflight(aux, auxReport);
       mainIpAsSeenByAux = await this.resolvePeerIp(main, aux);
       if (!isIP(mainIpAsSeenByAux)) throwError('Не удалось достоверно определить публичный IP MAIN для проверки AUX firewall.');
+      allowedMainIps = await this.resolveAuxAllowedMainIps(aux, mainIpAsSeenByAux, main);
       await this.verifyAux(aux, cascade.settings.auxPort);
-      await this.verifyAuxFirewall(aux, mainIpAsSeenByAux, cascade.settings.auxPort);
+      await this.verifyAuxFirewall(aux, allowedMainIps, cascade.settings.auxPort);
       await this.verifyMainToAux(main, aux, cascade.settings.auxPort, cascade.settings.auxSni);
       await this.verifyMainPanelPrivate(main, mainStage.panelPort, 0, snapshot.panelPublic !== undefined);
       this.emit('stage3-geodata', 'running', 'Проверяю геоданные Xray MAIN (нужна категория geosite:located-in-ru).');
@@ -673,7 +756,7 @@ export class DeployService {
           firewallWasOpen: wasPreviouslyReady, settings: structuredClone(cascade.settings), createdAt: Date.now()
         };
         snapshot.stage3Backup = stage3Backup;
-        await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`);
+        await this.secrets.put(JSON.stringify(snapshot), ref);
 
         // 3x-ui v3.12.0 only considers VLESS Vision eligible on TCP+TLS/Reality.
         // Our previous builder used RAW, so the panel silently omitted the flow.
@@ -708,7 +791,7 @@ export class DeployService {
           snapshot.stage3BaseDnsCaptured = true;
           snapshot.stage3BaseDnsPresent = Object.prototype.hasOwnProperty.call(currentTemplate.template, 'dns');
           if (snapshot.stage3BaseDnsPresent) snapshot.stage3BaseDns = structuredClone(currentTemplate.template.dns);
-          await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`);
+          await this.secrets.put(JSON.stringify(snapshot), ref);
         }
         const templateBase = !cascade.settings.dnsRouting
           ? restoreStage3DnsBaseline(currentTemplate.template, snapshot.stage3BaseDnsPresent === true, snapshot.stage3BaseDns)
@@ -750,7 +833,7 @@ export class DeployService {
       }
 
       this.emit('stage3-e2e', 'running', 'Проверяю реальное подключение: временный Xray-клиент на MAIN подключается к loopback inbound MAIN по Reality, а запрос проходит через outbound AUX.');
-      const runtime = await this.verifyStage3Current(main, aux, cascade.settings, snapshot, mainIpAsSeenByAux);
+      const runtime = await this.verifyStage3Current(main, aux, cascade.settings, snapshot, mainIpAsSeenByAux, allowedMainIps);
       const clientLink = buildVlessShareLink({
         uuid: snapshot.clientUuid, host: clientHost(main), port: cascade.settings.clientPort,
         publicKey: snapshot.clientPublicKey, shortId: snapshot.clientShortId,
@@ -771,7 +854,7 @@ export class DeployService {
       const syncedTarget = actualClientTargetHost.trim().toLowerCase();
       if (syncedTarget && syncedTarget !== currentCoverTarget) {
         const syncedSettings = { ...cascade.settings, clientCoverTarget: syncedTarget };
-        this.store.saveCascade(main.id, aux.id, syncedSettings);
+        this.store.saveCascade(cascade.mainServerId, aux.id, syncedSettings);
         readySettingsHash = crypto.createHash('sha256').update(JSON.stringify(syncedSettings)).digest('hex');
         this.store.addEvent('info', 'Cover target MAIN синхронизирован', `Фактический Reality target inbound MAIN (${syncedTarget}) синхронизирован с настройками каскада; клиентские ключи, UUID, shortId и SNI не изменены.`);
       }
@@ -782,13 +865,14 @@ export class DeployService {
       snapshot.stage3 = ready;
       snapshot.stage3Backup = stage3Backup;
       snapshot.deployInfo = info;
-      await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`);
-      this.store.updateCascadeStatus(cascade.id, 'ready');
+      await this.secrets.put(JSON.stringify(snapshot), ref);
+      if (primary) this.store.updateCascadeStatus(cascade.id, 'ready');
       this.store.updateServerStatus(main.id, 'ready');
       this.store.updateServerStatus(aux.id, 'ready');
-      this.store.addEvent('success', 'Этап 3 завершён: каскад активирован', ready.message);
+      this.store.addEvent('success', primary ? 'Этап 3 завершён: каскад активирован' : `Параллельный MAIN активирован: ${main.label}`, ready.message);
       this.emit('stage3-complete', 'success', ready.message);
-      await this.syncClientShareAddress();
+      if (primary) await this.syncClientShareAddress();
+      else await this.syncClientShareAddress(undefined, main.id);
       return ready;
     } catch (error) {
       const originalMessage = safeError(error);
@@ -863,7 +947,9 @@ export class DeployService {
           };
           const backupNetwork = recordValue(stage3Backup.inbound.streamSettings).network;
           if (wasPreviouslyReady && backupNetwork === 'tcp' && stage3Backup.previousClientFlow === 'xtls-rprx-vision') {
-            await this.verifyStage3Current(main, aux, stage3Backup.settings, snapshot, await this.resolvePeerIp(main, aux));
+            const rollbackMainIp = await this.resolvePeerIp(main, aux);
+            const rollbackAllowedIps = await this.resolveAuxAllowedMainIps(aux, rollbackMainIp, main);
+            await this.verifyStage3Current(main, aux, stage3Backup.settings, snapshot, rollbackMainIp, rollbackAllowedIps);
           } else if (wasPreviouslyReady) {
             // Legacy ready cascades could keep a RAW/no-flow inbound. Restoring
             // their backup is valid, but verifyStage3Current requires TCP+Vision;
@@ -902,15 +988,248 @@ export class DeployService {
         ...failed, message: `Новые настройки Stage 3 не применились; предыдущая рабочая конфигурация восстановлена. Текущие настройки каскада требуют повторного применения. Причина: ${originalMessage}`
       };
       if (wasPreviouslyReady && rollbackConfirmed) snapshot.deployInfo = previousDeployInfo;
-      await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`).catch(() => undefined);
-      this.store.updateCascadeStatus(cascade.id, wasPreviouslyReady && rollbackConfirmed ? 'ready' : 'incomplete');
-      if (!rollbackConfirmed) this.store.updateServerStatus(main.id, 'degraded', failureMessage);
+      await this.secrets.put(JSON.stringify(snapshot), ref).catch(() => undefined);
+      if (primary) {
+        this.store.updateCascadeStatus(cascade.id, wasPreviouslyReady && rollbackConfirmed ? 'ready' : 'incomplete');
+      }
+      if (!rollbackConfirmed || !primary) this.store.updateServerStatus(main.id, 'degraded', failureMessage);
       this.store.addEvent(rollbackConfirmed ? 'warning' : 'error', 'Этап 3 не завершён', failureMessage);
       this.emit('stage3-failed', rollbackConfirmed ? 'warning' : 'error', failureMessage);
       throw new Error(failureMessage);
     } finally {
       await this.releaseCoverAutoPause(main.id);
     }
+  }
+
+  /**
+   * Attach a second active MAIN to the same AUX. The new server receives its
+   * own 3x-ui credentials and snapshot, while client Reality/UUID/shortId and
+   * AUX keys are copied from the primary snapshot. AUX firewall keeps both MAIN
+   * IPs allowed; failures roll the firewall back to the previously active set.
+   */
+  async deployParallelMain(serverId: string, _runHardening = true): Promise<ParallelMainDeployResult> {
+    const cascade = this.store.getCascade();
+    if (!cascade) throw new Error('Сначала сохраните конфигурацию MAIN и AUX в мастере «Новый каскад».');
+    const primary = this.requireServer(cascade.mainServerId);
+    const aux = this.requireServer(cascade.auxServerId);
+    const target = this.requireServer(serverId);
+    if (primary.role !== 'main' || aux.role !== 'aux') throw new Error('Роли основного каскада не соответствуют MAIN/AUX.');
+    if (target.role !== 'main-parallel') throw new Error('Выбранный сервер должен иметь роль «MAIN · Параллельный (общий AUX)».');
+    if (target.id === primary.id) throw new Error('Сервер уже является основным MAIN.');
+    if (!target.hostKeyFingerprint) throw new Error('Сначала подтвердите SSH host key параллельного MAIN.');
+    if (!aux.hostKeyFingerprint) throw new Error('SSH host key AUX не подтверждён.');
+    if (!(await this.secrets.isPersistentEncryptionAvailable())) throw new Error('Защищённое постоянное хранилище недоступно; ключи нельзя безопасно перенести.');
+    if (this.store.getSettings().serverSideCoverAuto) {
+      throw new Error('Серверный агент cover target уже установлен. Удалите его в настройках, подключите параллельный MAIN и установите агент заново — обновлённый агент управляет cover target и SNI AUX на всех MAIN.');
+    }
+
+    const baseRef = `${DEPLOY_SECRET_PREFIX}${cascade.id}`;
+    const rawBase = await this.secrets.get(baseRef);
+    if (!rawBase) throw new Error('Защищённый снапшот каскада не найден. Сначала завершите основной каскад.');
+    let baseSnapshot: DeploymentSecrets;
+    try { baseSnapshot = JSON.parse(rawBase) as DeploymentSecrets; }
+    catch { throw new Error('Защищённый снапшот каскада повреждён.'); }
+    if (baseSnapshot.schema !== 1 || baseSnapshot.cascadeId !== cascade.id || baseSnapshot.mainServerId !== primary.id || baseSnapshot.auxServerId !== aux.id) {
+      throw new Error('Снапшот не соответствует текущему составу каскада. Подключение параллельного MAIN остановлено.');
+    }
+    const baseReady = baseSnapshot.stage3?.status === 'ready' || baseSnapshot.deployInfo?.status === 'ready';
+    if (!baseReady) throw new Error('Основной MAIN ещё не активирован (Stage 3 не завершён). Сначала завершите основной каскад.');
+    const auxStage = baseSnapshot.auxStage;
+    if (!auxStage || auxStage.status !== 'ready' || auxStage.host !== aux.host || auxStage.port !== cascade.settings.auxPort || auxStage.sni !== cascade.settings.auxSni) {
+      throw new Error('Stage 1 AUX не подтверждён для текущих параметров. Параллельный MAIN не подключён.');
+    }
+    if (!baseSnapshot.clientUuid || !baseSnapshot.clientPrivateKey || !baseSnapshot.clientPublicKey || !baseSnapshot.clientShortId ||
+        !baseSnapshot.auxUuid || !baseSnapshot.auxPrivateKey || !baseSnapshot.auxPublicKey || !baseSnapshot.auxShortId) {
+      throw new Error('В защищённом снапшоте отсутствуют ключи клиента или AUX. Параллельный MAIN не подключён.');
+    }
+
+    const parallelRef = parallelMainSecretRef(cascade.id, target.id);
+    let parallelSnapshot: DeploymentSecrets | undefined;
+    const rawParallel = await this.secrets.get(parallelRef).catch(() => undefined);
+    if (rawParallel) {
+      try {
+        const parsed = JSON.parse(rawParallel) as DeploymentSecrets;
+        if (parsed.schema !== 1 || parsed.cascadeId !== cascade.id || parsed.mainServerId !== target.id || parsed.auxServerId !== aux.id) {
+          throw new Error('Сохранённый снапшот параллельного MAIN не соответствует серверу.');
+        }
+        if (parsed.stage3?.status === 'ready' || parsed.deployInfo?.status === 'ready') {
+          throw new Error('Параллельный MAIN уже подключён к этому AUX. Для повторного подключения сначала удалите его запись.');
+        }
+        parallelSnapshot = parsed;
+      } catch (error) {
+        if (error instanceof Error && error.message.includes('уже подключён')) throw error;
+        throw new Error(`Не удалось безопасно прочитать снапшот параллельного MAIN: ${safeError(error)}`);
+      }
+    }
+    if (!parallelSnapshot) {
+      parallelSnapshot = {
+        schema: 1,
+        cascadeId: cascade.id,
+        mainServerId: target.id,
+        auxServerId: aux.id,
+        clientUuid: baseSnapshot.clientUuid,
+        clientPrivateKey: baseSnapshot.clientPrivateKey,
+        clientPublicKey: baseSnapshot.clientPublicKey,
+        clientShortId: baseSnapshot.clientShortId,
+        auxUuid: baseSnapshot.auxUuid,
+        auxPrivateKey: baseSnapshot.auxPrivateKey,
+        auxPublicKey: baseSnapshot.auxPublicKey,
+        auxShortId: baseSnapshot.auxShortId,
+        panelUsername: `cv_${randomBytes(6).toString('hex')}`,
+        panelPassword: randomBytes(24).toString('base64url'),
+        panelWebBasePath: randomBytes(20).toString('hex'),
+        createdAt: Date.now(),
+        auxStage: structuredClone(auxStage),
+      };
+    }
+
+    const existingServers: ServerRecord[] = [primary];
+    for (const parallel of await this.activeParallelMains(cascade)) {
+      if (parallel.id !== target.id && !existingServers.some((item) => item.id === parallel.id)) existingServers.push(parallel);
+    }
+    const existingIps: string[] = [];
+    for (const server of existingServers) {
+      const ip = await this.resolvePeerIp(server, aux);
+      if (!isIP(ip)) throw new Error(`Не удалось определить IP активного MAIN (${server.host}) с AUX.`);
+      if (!existingIps.includes(ip)) existingIps.push(ip);
+    }
+    const targetIp = await this.resolvePeerIp(target, aux);
+    if (!isIP(targetIp)) throw new Error('Не удалось определить публичный IP параллельного MAIN с AUX.');
+    if (existingIps.includes(targetIp)) throw new Error('Параллельный MAIN имеет тот же публичный IP, что и уже активный MAIN.');
+    const nextIps = [...existingIps, targetIp];
+
+    this.store.addEvent('warning', 'Подключение параллельного MAIN', `Подключаю ${target.label} (${target.host}) к общему AUX ${aux.host}. Клиентские ключи и AUX сохраняются.`);
+    let firewallChanged = false;
+    let clientSyncWarning = '';
+    try {
+      // Persist before touching AUX so even an interrupted run can be safely
+      // retried or detached (the snapshot is the local record of this MAIN).
+      await this.secrets.put(JSON.stringify(parallelSnapshot), parallelRef);
+      await this.syncAuxFirewallForMains(aux, nextIps, cascade.settings.auxPort);
+      firewallChanged = true;
+
+      const main = await this.deployMainOnlyWithContext({
+        cascade, main: target, aux, ref: parallelRef, snapshot: parallelSnapshot, primary: false,
+      });
+      const stage3 = await this.deployStage3WithContext({
+        cascade, main: target, aux, ref: parallelRef, snapshot: parallelSnapshot, primary: false,
+      });
+
+      try {
+        await this.replicateClientsToParallelMain(primary, target);
+      } catch (error) {
+        clientSyncWarning = safeError(error);
+        this.store.addEvent('error', 'Синхронизация клиентов параллельного MAIN', `Параллельный MAIN подключён, но список клиентов 3x-ui не синхронизирован: ${clientSyncWarning}. Повторите операцию после проверки панели.`);
+      }
+
+      const info = parallelSnapshot.deployInfo;
+      if (!info) throw new Error('Stage 3 не сохранил данные подключения параллельного MAIN.');
+      this.store.updateServerStatus(target.id, 'ready');
+      this.store.addEvent('success', 'Параллельный MAIN подключён', `Каскад теперь обслуживают основной MAIN ${primary.host} и параллельный MAIN ${target.host}; оба используют один AUX ${aux.host}. Клиентские ключи, UUID, shortId и AUX не изменены.`);
+      return {
+        serverId: target.id,
+        host: target.host,
+        publicHost: target.publicHost,
+        main,
+        stage3,
+        info,
+        ...(clientSyncWarning ? { warning: `Список клиентов не синхронизирован: ${clientSyncWarning}` } : {}),
+      };
+    } catch (error) {
+      let rollbackNote = '';
+      if (firewallChanged) {
+        try {
+          await this.syncAuxFirewallForMains(aux, existingIps, cascade.settings.auxPort);
+          rollbackNote = ' Доступ нового MAIN к AUX отозван.';
+        } catch (rollbackError) {
+          rollbackNote = ` Автоматический отзыв доступа нового MAIN к AUX не подтверждён: ${safeError(rollbackError)}. Проверьте firewall AUX вручную.`;
+        }
+      }
+      const message = safeError(error);
+      this.store.updateServerStatus(target.id, 'degraded', message);
+      this.store.addEvent('error', 'Параллельный MAIN не подключён', `${message}.${rollbackNote}`);
+      throw new Error(`Параллельный MAIN не подключён.${rollbackNote} Причина: ${message}`);
+    }
+  }
+
+  /** Remove a parallel MAIN from the AUX firewall and delete its per-server snapshot. */
+  async detachParallelMain(serverId: string): Promise<void> {
+    const cascade = this.store.getCascade();
+    if (!cascade) throw new Error('Сначала сохраните конфигурацию MAIN и AUX.');
+    const server = this.requireServer(serverId);
+    const primary = this.requireServer(cascade.mainServerId);
+    const aux = this.requireServer(cascade.auxServerId);
+    if (primary.role !== 'main' || aux.role !== 'aux') throw new Error('Роли основного каскада не соответствуют MAIN/AUX.');
+    if (server.id === primary.id) throw new Error('Нельзя отключить основной MAIN этой операцией.');
+    const secretRef = parallelMainSecretRef(cascade.id, serverId);
+    const stored = await this.secrets.get(secretRef).catch(() => undefined);
+    // The parallel snapshot is written only after AUX firewall sync starts;
+    // without it there is no app-managed deployment to detach from AUX.
+    if (!stored) {
+      this.secrets.delete(secretRef);
+      this.store.setServerRole(serverId, 'retired');
+      this.store.updateServerStatus(serverId, 'retired');
+      return;
+    }
+    const remainingIps: string[] = [];
+    const primaryIp = await this.resolvePeerIp(primary, aux);
+    if (!isIP(primaryIp)) throw new Error('Не удалось определить IP основного MAIN с AUX.');
+    remainingIps.push(primaryIp);
+    for (const parallel of await this.activeParallelMains(cascade)) {
+      if (parallel.id === serverId) continue;
+      const ip = await this.resolvePeerIp(parallel, aux);
+      if (!isIP(ip)) throw new Error(`Не удалось определить IP параллельного MAIN (${parallel.host}) с AUX.`);
+      if (!remainingIps.includes(ip)) remainingIps.push(ip);
+    }
+    await this.syncAuxFirewallForMains(aux, remainingIps, cascade.settings.auxPort);
+    if (this.store.getSettings().serverSideCoverAuto) {
+      const markerId = `${cascade.id}-${serverId}`;
+      const cleanup = await this.ssh.execScript(
+        aux.id,
+        buildCoverAutoAuxCleanupScript(cascade.id, markerId),
+        30000,
+        { allowNonZeroExit: true }
+      );
+      if (!cleanup.stdout.includes('CASCADE_AUX_AGENT_CLEANED=1')) {
+        throw new Error(`Не удалось отозвать AUX-ключ агента параллельного MAIN ${server.label}: ${safeError(cleanup.stderr || cleanup.stdout || 'нет ответа')}`);
+      }
+      try {
+        const removed = await this.ssh.execScript(serverId, buildCoverAutoUninstallScript(), 30000, { allowNonZeroExit: true });
+        if (!removed.stdout.includes('CASCADE_COVER_AUTO_REMOVED=1')) {
+          this.store.addEvent('warning', 'Авто-замена cover target', `AUX-ключ агента отозван, но локальный агент на ${server.label} (${server.host}) не подтвердил удаление: ${safeError(removed.stderr || removed.stdout || 'нет ответа')}`);
+        }
+      } catch (error) {
+        this.store.addEvent('warning', 'Авто-замена cover target', `AUX-ключ агента отозван, но удалить локальный агент на ${server.label} (${server.host}) не удалось: ${safeError(error)}`);
+      }
+    }
+    this.secrets.delete(secretRef);
+    this.store.setServerRole(serverId, 'retired');
+    this.store.updateServerStatus(serverId, 'retired');
+    this.store.addEvent('warning', 'Параллельный MAIN отключён', `${server.label} (${server.host}) отключён от AUX ${aux.host}. Основной MAIN и клиентские ключи не изменены.`);
+  }
+
+  /** Re-copy 3x-ui clients from the primary MAIN to an already attached parallel MAIN. */
+  async syncParallelMainClients(serverId: string): Promise<{ syncedClients: number }> {
+    const cascade = this.store.getCascade();
+    if (!cascade) throw new Error('Сначала сохраните конфигурацию MAIN и AUX.');
+    const primary = this.requireServer(cascade.mainServerId);
+    const aux = this.requireServer(cascade.auxServerId);
+    const target = this.requireServer(serverId);
+    if (primary.role !== 'main' || aux.role !== 'aux') throw new Error('Роли основного каскада не соответствуют MAIN/AUX.');
+    if (target.role !== 'main-parallel') throw new Error('Сервер не является параллельным MAIN.');
+    if (!target.hostKeyFingerprint) throw new Error('SSH host key параллельного MAIN не подтверждён.');
+    const { snapshot } = await this.getMainSnapshotContext(cascade, target);
+    if (snapshot.stage3?.status !== 'ready' && snapshot.deployInfo?.status !== 'ready') {
+      throw new Error('Параллельный MAIN ещё не активирован. Сначала завершите его подключение к AUX.');
+    }
+    const targetIp = await this.resolvePeerIp(target, aux);
+    const allowedMainIps = await this.resolveAuxAllowedMainIps(aux, targetIp, target);
+    await this.verifyAuxFirewall(aux, allowedMainIps, cascade.settings.auxPort);
+    const syncedClients = await this.replicateClientsToParallelMain(primary, target);
+    await this.syncClientShareAddress(undefined, target.id).catch(() => false);
+    this.store.updateServerStatus(target.id, 'ready');
+    this.store.addEvent('success', 'Клиенты параллельного MAIN синхронизированы', `Список клиентов 3x-ui скопирован с основного MAIN ${primary.host} на параллельный MAIN ${target.host}: ${syncedClients}.`);
+    return { syncedClients };
   }
 
   /**
@@ -921,6 +1240,7 @@ export class DeployService {
   async replaceMainServer(newMainId: string, runHardening = true): Promise<{ main: MainDeployState; stage3: Stage3DeployState }> {
     const cascade = this.store.getCascade();
     if (!cascade) throw new Error('Сначала сохраните конфигурацию каскада.');
+    await this.assertNoParallelMains('Замена основного MAIN');
     const oldMain = this.requireServer(cascade.mainServerId);
     const aux = this.requireServer(cascade.auxServerId);
     const newMain = this.requireServer(newMainId);
@@ -1008,6 +1328,7 @@ export class DeployService {
   async precheckAuxReplacement(newAuxId: string): Promise<AuxPrecheckReport> {
     const cascade = this.store.getCascade();
     if (!cascade) throw new Error('Сначала сохраните конфигурацию каскада.');
+    await this.assertNoParallelMains('Замена AUX');
     const main = this.requireServer(cascade.mainServerId);
     const oldAux = this.requireServer(cascade.auxServerId);
     const newAux = this.requireServer(newAuxId);
@@ -1378,6 +1699,7 @@ export class DeployService {
   async replaceAuxServer(newAuxId: string): Promise<{ aux: AuxDeployState; stage3: Stage3DeployState }> {
     const cascade = this.store.getCascade();
     if (!cascade) throw new Error('Сначала сохраните конфигурацию каскада.');
+    await this.assertNoParallelMains('Замена AUX');
     if (this.auxReplaceInFlight.has(cascade.id)) {
       throw new Error('Замена AUX уже выполняется для этого каскада.');
     }
@@ -1586,6 +1908,23 @@ export class DeployService {
     if (!(await this.secrets.isPersistentEncryptionAvailable())) throw new Error('Защищённое постоянное хранилище ОС недоступно. Пароли панели и ключи Reality нельзя безопасно сохранить.');
 
     const snapshot = await this.getOrCreateSnapshot(cascade, main, aux);
+    return this.deployMainOnlyWithContext({
+      cascade,
+      main,
+      aux,
+      ref: `${DEPLOY_SECRET_PREFIX}${cascade.id}`,
+      snapshot,
+      primary: true,
+    });
+  }
+
+  private async deployMainOnlyWithContext(ctx: MainDeployContext): Promise<MainDeployState> {
+    const { cascade, main, aux, ref, snapshot, primary } = ctx;
+    if ((main.role !== 'main' && main.role !== 'main-parallel') || aux.role !== 'aux') {
+      throw new Error('Роли серверов каскада не соответствуют MAIN/AUX.');
+    }
+    if (!main.hostKeyFingerprint || !aux.hostKeyFingerprint) throw new Error('Сначала подтвердите SSH host key обоих серверов.');
+    if (!(await this.secrets.isPersistentEncryptionAvailable())) throw new Error('Защищённое постоянное хранилище ОС недоступно. Пароли панели и ключи Reality нельзя безопасно сохранить.');
     const auxStage = snapshot.auxStage;
     if (!auxStage || auxStage.status !== 'ready' || auxStage.host !== aux.host ||
         auxStage.port !== cascade.settings.auxPort || auxStage.sni !== cascade.settings.auxSni) {
@@ -1601,7 +1940,7 @@ export class DeployService {
       } while (panelPort === clientPort);
     }
     const settings = { ...cascade.settings, panelPort };
-    if (panelPort !== configuredPanelPort) this.store.saveCascade(main.id, aux.id, settings);
+    if (primary && panelPort !== configuredPanelPort) this.store.saveCascade(main.id, aux.id, settings);
 
     const startedAt = Date.now();
     const state: MainDeployState = {
@@ -1611,12 +1950,13 @@ export class DeployService {
       panelPort,
       clientPort,
       startedAt,
-      message: 'Выполняется Stage 2 — подготовка MAIN.'
+      message: primary ? 'Выполняется Stage 2 — подготовка MAIN.' : 'Выполняется Stage 2 — подготовка параллельного MAIN.'
     };
     snapshot.mainStage = state;
-    await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`);
+    await this.secrets.put(JSON.stringify(snapshot), ref);
     this.store.updateServerStatus(main.id, 'provisioning');
     this.emit('main-preflight', 'running', 'Проверяю MAIN и повторно проверяю готовность AUX.');
+    let currentStage = 'Preflight';
 
     try {
       const [mainReport, auxReport] = await Promise.all([
@@ -1625,23 +1965,29 @@ export class DeployService {
       ]);
       this.assertPreflight(main, mainReport);
       this.assertPreflight(aux, auxReport);
+      currentStage = 'проверка SNI клиента на MAIN';
       this.emit('main-client-sni', 'running', `Проверяю SNI ${settings.clientSni} с MAIN до установки панели и изменения конфигурации.`);
       const clientSniProbe = await this.probeSni(main.id, settings.clientSni);
       if (!clientSniProbe.ok) throwError(clientSniProbe.message);
       this.emit('main-client-sni', 'success', clientSniProbe.message);
+      currentStage = 'проверка готовности AUX';
       await this.verifyAux(aux, settings.auxPort);
 
+      currentStage = 'определение IP и проверка firewall AUX';
       const mainIpAsSeenByAux = await this.resolvePeerIp(main, aux);
       const auxIpAsSeenByMain = await this.resolvePeerIp(aux, main);
       if (!isIP(mainIpAsSeenByAux) || !isIP(auxIpAsSeenByMain)) {
         throwError('Не удалось достоверно определить публичные IP обоих узлов. Stage 2 остановлен до изменений MAIN.');
       }
-      await this.verifyAuxFirewall(aux, mainIpAsSeenByAux, settings.auxPort);
+      const allowedMainIps = await this.resolveAuxAllowedMainIps(aux, mainIpAsSeenByAux, main);
+      await this.verifyAuxFirewall(aux, allowedMainIps, settings.auxPort);
 
+      currentStage = 'проверка занятости портов MAIN';
       await this.assertPortAvailable(main.id, mainReport, panelPort, 'Порт панели 3x-ui', ['x-ui']);
       await this.assertPortAvailable(main.id, mainReport, clientPort, 'Клиентский порт MAIN', []);
       await this.assertMainStagePortsClosed(main, clientPort, panelPort);
 
+      currentStage = 'харденинг MAIN';
       this.emit('main-hardening', 'running', 'Применяю Hardening MAIN без открытия клиентского порта.');
       const hardeningOutput = await this.ssh.applyScriptAndVerify(
         main.id,
@@ -1651,9 +1997,11 @@ export class DeployService {
       if (!hardeningOutput.includes('CASCADE_HARDENING_OK')) throwError('Hardening MAIN не подтвердил завершение.');
       await this.rebootIfRequired(main);
 
+      currentStage = 'установка 3x-ui';
       this.emit('main-install', 'running', `Устанавливаю 3x-ui ${XUI_VERSION} на MAIN с loopback-only панелью.`);
       await this.installMain(main, panelPort, snapshot);
 
+      currentStage = 'настройка 3x-ui и Xray';
       let subscriptionPort = 0;
       const expectedAux = {
         host: aux.host,
@@ -1687,7 +2035,7 @@ export class DeployService {
         if (!snapshot.mainXrayTemplateBackup) {
           snapshot.mainXrayTemplateBackup = structuredClone(initialTemplate.template);
           snapshot.mainXrayTemplateBackupAt = Date.now();
-          await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`);
+          await this.secrets.put(JSON.stringify(snapshot), ref);
         }
 
         let inbounds = await api.listInbounds();
@@ -1756,6 +2104,7 @@ export class DeployService {
         subscriptionPort = Number(panelSettings.subPort ?? 0);
       });
 
+      currentStage = 'перезапуск 3x-ui';
       this.emit('main-panel-restart', 'running', 'Перезапускаю 3x-ui и проверяю сохранение настроек после перезапуска.');
       await this.ssh.exec(main.id, 'systemctl restart x-ui && systemctl is-active --quiet x-ui', 45000);
       await this.ssh.exec(
@@ -1789,7 +2138,9 @@ export class DeployService {
         verifyMainAuxOutbound(assembled, expectedAux);
       });
 
+      currentStage = 'проверка приватности панели MAIN';
       await this.verifyMainPanelPrivate(main, panelPort, subscriptionPort);
+      currentStage = 'проверка изоляции портов MAIN';
       await this.verifyMainStageIsolation(main, clientPort, panelPort);
 
       const ready: MainDeployState = {
@@ -1799,18 +2150,20 @@ export class DeployService {
         message: `MAIN подготовлен: 3x-ui ${XUI_VERSION}, Xray ${XRAY_VERSION}. Панель доступна только через SSH-туннель; клиентский inbound выключен, клиентский порт закрыт до Stage 3.`
       };
       snapshot.mainStage = ready;
-      await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`);
-      this.store.updateServerStatus(main.id, 'ready');
-      this.store.updateCascadeStatus(cascade.id, 'incomplete');
-      this.store.addEvent('success', 'Этап 2 завершён: MAIN', ready.message);
+      await this.secrets.put(JSON.stringify(snapshot), ref);
+      // A parallel MAIN becomes active only after Stage 3 opens its client
+      // listener and passes E2E; until then it stays in provisioning.
+      this.store.updateServerStatus(main.id, primary ? 'ready' : 'provisioning');
+      if (primary) this.store.updateCascadeStatus(cascade.id, 'incomplete');
+      this.store.addEvent('success', primary ? 'Этап 2 завершён: MAIN' : `Этап 2 завершён: параллельный MAIN ${main.label}`, ready.message);
       this.emit('main-complete', 'success', ready.message);
       return ready;
     } catch (error) {
-      const message = safeError(error);
+      const message = `Шаг «${currentStage}»: ${safeError(error)}`;
       snapshot.mainStage = { ...state, status: 'incomplete', finishedAt: Date.now(), message };
-      await this.secrets.put(JSON.stringify(snapshot), `${DEPLOY_SECRET_PREFIX}${cascade.id}`).catch(() => undefined);
+      await this.secrets.put(JSON.stringify(snapshot), ref).catch(() => undefined);
       this.store.updateServerStatus(main.id, 'degraded', message);
-      this.store.updateCascadeStatus(cascade.id, 'incomplete');
+      if (primary) this.store.updateCascadeStatus(cascade.id, 'incomplete');
       this.store.addEvent('error', 'Этап MAIN не завершён', message);
       this.emit('main-failed', 'error', message);
       throw new Error(`Этап MAIN не завершён. Ключи и резервная копия Xray template сохранены; повторный запуск продолжит с теми же данными. Причина: ${message}`);
@@ -2013,30 +2366,134 @@ export class DeployService {
     }
   }
 
-  /** Open an authenticated 3x-ui API session through the SSH tunnel. */
-  private async withMainPanelApi<T>(fn: (api: PanelApiClient, snapshot: DeploymentSecrets, main: ServerRecord) => Promise<T>): Promise<T> {
-    const cascade = this.store.getCascade();
-    if (!cascade) throw new Error('Сначала сохраните конфигурацию MAIN и AUX в мастере «Новый каскад».');
-    const main = this.requireServer(cascade.mainServerId);
-    if (main.role !== 'main') throw new Error('Управление клиентами доступно только на MAIN.');
-    if (!main.hostKeyFingerprint) throw new Error('Сначала подтвердите SSH host key MAIN.');
-    const ref = `${DEPLOY_SECRET_PREFIX}${cascade.id}`;
+  /** Resolve the encrypted snapshot and secret ref for the primary or a parallel MAIN. */
+  private async getMainSnapshotContext(
+    cascade: CascadeRecord,
+    main: ServerRecord
+  ): Promise<{ ref: string; snapshot: DeploymentSecrets }> {
+    const ref = main.id === cascade.mainServerId
+      ? `${DEPLOY_SECRET_PREFIX}${cascade.id}`
+      : parallelMainSecretRef(cascade.id, main.id);
     const raw = await this.secrets.get(ref);
-    if (!raw) throw new Error('Защищённый снапшот каскада не найден. Сначала завершите Stage 3.');
+    if (!raw) {
+      throw new Error(main.id === cascade.mainServerId
+        ? 'Защищённый снапшот каскада не найден. Сначала завершите Stage 3.'
+        : 'Снапшот параллельного MAIN не найден. Сначала подключите параллельный MAIN.');
+    }
     let snapshot: DeploymentSecrets;
     try { snapshot = JSON.parse(raw) as DeploymentSecrets; }
     catch { throw new Error('Защищённый снапшот каскада повреждён.'); }
-    if (snapshot.schema !== 1 || snapshot.cascadeId !== cascade.id || snapshot.mainServerId !== main.id) {
+    if (snapshot.schema !== 1 || snapshot.cascadeId !== cascade.id || snapshot.mainServerId !== main.id || snapshot.auxServerId !== cascade.auxServerId) {
       throw new Error('Снапшот каскада не соответствует текущим серверам.');
     }
-    const panelPort = snapshot.mainStage?.panelPort ?? snapshot.deployInfo?.panelPort ?? cascade.settings.panelPort;
-    if (!Number.isInteger(panelPort) || panelPort < 20000 || panelPort > 60000) throw new Error('В снапшоте отсутствует корректный порт панели MAIN.');
+    return { ref, snapshot };
+  }
+
+  /** Open an authenticated 3x-ui API session through the SSH tunnel. */
+  private async withMainPanelApi<T>(
+    fn: (api: PanelApiClient, snapshot: DeploymentSecrets, main: ServerRecord) => Promise<T>,
+    mainId?: string
+  ): Promise<T> {
+    const cascade = this.store.getCascade();
+    if (!cascade) throw new Error('Сначала сохраните конфигурацию MAIN и AUX в мастере «Новый каскад».');
+    const main = mainId ? this.requireServer(mainId) : this.requireServer(cascade.mainServerId);
+    if (main.role !== 'main' && main.role !== 'main-parallel') throw new Error('Управление клиентами доступно только на MAIN.');
+    if (!main.hostKeyFingerprint) throw new Error(`Сначала подтвердите SSH host key MAIN (${main.label}).`);
+    const { snapshot } = await this.getMainSnapshotContext(cascade, main);
+    const panelPort = snapshot.mainStage?.panelPort ?? snapshot.deployInfo?.panelPort ?? (main.role === 'main' ? cascade.settings.panelPort : undefined);
+    if (!Number.isInteger(panelPort) || Number(panelPort) < 20000 || Number(panelPort) > 60000) throw new Error('В снапшоте отсутствует корректный порт панели MAIN.');
     if (!snapshot.panelUsername || !snapshot.panelPassword || !snapshot.panelWebBasePath) throw new Error('В снапшоте отсутствуют учётные данные панели MAIN.');
-    return this.ssh.withLocalForward(main.id, panelPort, async (origin) => {
+    return this.ssh.withLocalForward(main.id, Number(panelPort), async (origin) => {
       const api = new PanelApiClient(origin, snapshot.panelWebBasePath, snapshot.panelUsername, snapshot.panelPassword);
       await api.login();
       return fn(api, snapshot, main);
     });
+  }
+
+  /** All active MAINs (primary first, then connected parallel MAINs). */
+  private async activeMainPanelServers(): Promise<ServerRecord[]> {
+    const cascade = this.store.getCascade();
+    if (!cascade) return [];
+    const primary = this.store.getServer(cascade.mainServerId);
+    if (!primary || primary.role !== 'main') return [];
+    return [primary, ...(await this.activeParallelMains(cascade)).filter((item) => item.id !== primary.id)];
+  }
+
+  private async ensureMainPanelsReachable(targets: ServerRecord[]): Promise<void> {
+    for (const target of targets) {
+      try {
+        await this.withMainPanelApi(async () => undefined, target.id);
+      } catch (error) {
+        throw new Error(`Панель MAIN ${target.label} (${target.host}) недоступна: ${safeError(error)}`);
+      }
+    }
+  }
+
+  private async replicateClientsToParallelMain(primary: ServerRecord, parallel: ServerRecord): Promise<number> {
+    const sourceRows = await this.withMainPanelApi(async (api) => api.listClients());
+    const source = sourceRows
+      .map((row) => this.toManagedClient(row))
+      .filter((row) => row.email.trim() !== '');
+    await this.withMainPanelApi(async (api) => {
+      const inbounds = await api.listInbounds();
+      const managed = inbounds.find((item) => item.remark === 'Cascade VPN Manager');
+      if (!managed || !Number.isInteger(Number(managed.id)) || Number(managed.id) < 1) {
+        throw new Error('На параллельном MAIN не найден управляемый inbound.');
+      }
+      const inboundId = Number(managed.id);
+      const targetRows = await api.listClients();
+      const target = new Map(
+        targetRows
+          .map((row) => this.toManagedClient(row))
+          .filter((row) => row.email.trim() !== '')
+          .map((row) => [row.email.trim().toLowerCase(), row] as const)
+      );
+      const expectedEmails = new Set(source.map((row) => row.email.trim().toLowerCase()));
+
+      for (const row of source) {
+        const email = row.email.trim();
+        const flow: 'xtls-rprx-vision' | '' = row.flow === 'xtls-rprx-vision' ? 'xtls-rprx-vision' : '';
+        const existing = target.get(email.toLowerCase());
+        if (existing) {
+          if (existing.uuid !== row.uuid) {
+            throw new Error(`Клиент ${email} уже существует на параллельном MAIN с другим UUID. Автоматическая перезапись остановлена.`);
+          }
+          const patch: ManagedClientPatch = {};
+          if (existing.flow !== flow) patch.flow = flow;
+          if (existing.enable !== row.enable) patch.enable = row.enable;
+          if (existing.expiryTime !== row.expiryTime) patch.expiryTime = row.expiryTime;
+          if (existing.totalGB !== row.totalGB) patch.totalGB = row.totalGB;
+          if (Object.keys(patch).length) await api.updateClient(email, patch, inboundId);
+        } else {
+          await api.addClient(email, row.uuid, inboundId, flow);
+          const patch: ManagedClientPatch = {};
+          if (!row.enable) patch.enable = false;
+          if (row.expiryTime) patch.expiryTime = row.expiryTime;
+          if (row.totalGB) patch.totalGB = row.totalGB;
+          if (Object.keys(patch).length) await api.updateClient(email, patch, inboundId);
+        }
+      }
+      for (const row of targetRows) {
+        const email = this.toManagedClient(row).email.trim();
+        if (email && !expectedEmails.has(email.toLowerCase())) {
+          await api.deleteClient(email);
+        }
+      }
+      const verified = await api.listClients();
+      const verifiedByEmail = new Map(
+        verified
+          .map((row) => this.toManagedClient(row))
+          .filter((row) => row.email.trim() !== '')
+          .map((row) => [row.email.trim().toLowerCase(), row] as const)
+      );
+      for (const row of source) {
+        const match = verifiedByEmail.get(row.email.trim().toLowerCase());
+        if (!match || match.uuid !== row.uuid) {
+          throw new Error(`Клиент ${row.email} не подтверждён на параллельном MAIN (${primary.label} → ${parallel.label}).`);
+        }
+      }
+    }, parallel.id);
+    return source.length;
   }
 
   private toManagedClient(row: {
@@ -2063,41 +2520,107 @@ export class DeployService {
   }
 
   async listPanelClients(): Promise<ManagedClientSummary[]> {
-    return this.withMainPanelApi(async (api) => {
-      const rows = await api.listClients();
-      const online = await api.getOnlineClients().catch(() => [] as string[]);
-      const onlineSet = new Set(online.map((email) => email.trim().toLowerCase()));
-      return rows.map((row) => this.toManagedClient(row, onlineSet.has(String(row.email ?? '').trim().toLowerCase())));
-    });
+    const targets = await this.activeMainPanelServers();
+    if (!targets.length) throw new Error('В каскаде нет активного MAIN.');
+    let lastError: unknown;
+    const merged = new Map<string, ManagedClientSummary>();
+    let successes = 0;
+    for (const target of targets) {
+      try {
+        const rows = await this.withMainPanelApi(async (api) => {
+          const list = await api.listClients();
+          const online = await api.getOnlineClients().catch(() => [] as string[]);
+          const onlineSet = new Set(online.map((email) => email.trim().toLowerCase()));
+          return list.map((row) => this.toManagedClient(row, onlineSet.has(String(row.email ?? '').trim().toLowerCase())));
+        }, target.id);
+        successes += 1;
+        for (const row of rows) {
+          if (!row.email.trim()) continue;
+          const key = row.email.trim().toLowerCase();
+          const existing = merged.get(key);
+          if (existing) {
+            existing.online = existing.online || row.online;
+            existing.up += row.up;
+            existing.down += row.down;
+            existing.inboundIds = [...new Set([...existing.inboundIds, ...row.inboundIds])];
+          } else {
+            merged.set(key, { ...row });
+          }
+        }
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (!successes) throw lastError instanceof Error ? lastError : new Error('Не удалось прочитать клиентов ни с одного активного MAIN.');
+    return [...merged.values()];
   }
 
   async getPanelClient(email: string): Promise<ManagedClientDetails> {
-    return this.withMainPanelApi(async (api, snapshot, main) => {
-      const details = await api.getClientByEmail(email);
-      const online = await api.getOnlineClients().catch(() => [] as string[]);
-      const record = details.client as Record<string, unknown>;
-      const summary = this.toManagedClient({
-        id: typeof record.id === 'number' ? record.id : undefined,
-        email: typeof record.email === 'string' ? record.email : '',
-        uuid: typeof record.uuid === 'string' ? record.uuid : '',
-        enable: record.enable === true,
-        flow: typeof record.flow === 'string' ? record.flow : '',
-        inboundIds: details.inboundIds,
-        expiryTime: typeof record.expiryTime === 'number' ? record.expiryTime : undefined,
-        totalGB: typeof record.totalGB === 'number' ? record.totalGB : undefined
-      }, online.some((item) => item.trim().toLowerCase() === email.trim().toLowerCase()));
-      const link = buildVlessShareLink({
-        uuid: summary.uuid, host: clientHost(main), port: snapshot.mainStage?.clientPort ?? 443,
-        publicKey: snapshot.clientPublicKey, shortId: snapshot.clientShortId,
-        sni: this.store.getCascade()?.settings.clientSni ?? '', remark: summary.email
-      });
-      return { ...summary, publicKey: snapshot.clientPublicKey, shortId: snapshot.clientShortId,
-        sni: this.store.getCascade()?.settings.clientSni ?? '', host: clientHost(main),
-        clientPort: snapshot.mainStage?.clientPort ?? 443, link };
-    });
+    const targets = await this.activeMainPanelServers();
+    if (!targets.length) throw new Error('В каскаде нет активного MAIN.');
+    let lastError: unknown;
+    for (const target of targets) {
+      try {
+        return await this.withMainPanelApi(async (api, snapshot, main) => {
+          const details = await api.getClientByEmail(email);
+          const online = await api.getOnlineClients().catch(() => [] as string[]);
+          const record = details.client as Record<string, unknown>;
+          const summary = this.toManagedClient({
+            id: typeof record.id === 'number' ? record.id : undefined,
+            email: typeof record.email === 'string' ? record.email : '',
+            uuid: typeof record.uuid === 'string' ? record.uuid : '',
+            enable: record.enable === true,
+            flow: typeof record.flow === 'string' ? record.flow : '',
+            inboundIds: details.inboundIds,
+            expiryTime: typeof record.expiryTime === 'number' ? record.expiryTime : undefined,
+            totalGB: typeof record.totalGB === 'number' ? record.totalGB : undefined
+          }, online.some((item) => item.trim().toLowerCase() === email.trim().toLowerCase()));
+          const cascade = this.store.getCascade();
+          const sni = cascade?.settings.clientSni ?? '';
+          const clientPort = snapshot.mainStage?.clientPort ?? cascade?.settings.clientPort ?? 443;
+          const link = buildVlessShareLink({
+            uuid: summary.uuid, host: clientHost(main), port: clientPort,
+            publicKey: snapshot.clientPublicKey, shortId: snapshot.clientShortId,
+            sni, remark: summary.email
+          });
+          const endpoints = targets.map((server) => ({
+            serverId: server.id,
+            label: server.label,
+            host: clientHost(server),
+            sshHost: server.host,
+            role: server.role === 'main-parallel' ? 'main-parallel' as const : 'main' as const,
+            port: clientPort,
+            link: buildVlessShareLink({
+              uuid: summary.uuid, host: clientHost(server), port: clientPort,
+              publicKey: snapshot.clientPublicKey, shortId: snapshot.clientShortId,
+              sni, remark: summary.email
+            })
+          }));
+          return { ...summary, publicKey: snapshot.clientPublicKey, shortId: snapshot.clientShortId,
+            sni, host: clientHost(main), clientPort, link, endpoints };
+        }, target.id);
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('Не удалось прочитать клиента ни с одного активного MAIN.');
   }
 
   async getPanelClientStats(email: string): Promise<ManagedClientStats> {
+    const targets = await this.activeMainPanelServers();
+    if (!targets.length) throw new Error('В каскаде нет активного MAIN.');
+    let lastError: unknown;
+    for (const target of targets) {
+      try {
+        return await this.getPanelClientStatsOn(email, target.id);
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error('Не удалось прочитать статистику клиента ни с одного активного MAIN.');
+  }
+
+  private async getPanelClientStatsOn(email: string, mainId?: string): Promise<ManagedClientStats> {
     return this.withMainPanelApi(async (api) => {
       // A single SSH local forward is more reliable with sequential panel calls:
       // seven parallel keep-alive sockets occasionally race with ssh2 channel setup
@@ -2187,7 +2710,7 @@ export class DeployService {
         })),
         events
       };
-    });
+    }, mainId);
   }
 
   /**
@@ -2280,19 +2803,45 @@ export class DeployService {
 
   async addPanelClient(email: string, flow: 'xtls-rprx-vision' | ''): Promise<ManagedClientDetails> {
     const uuid = randomUUID();
-    await this.withMainPanelApi(async (api) => {
-      const inbounds = await api.listInbounds();
-      const managed = inbounds.find((item) => item.remark === 'Cascade VPN Manager');
-      if (!managed || !Number.isInteger(Number(managed.id)) || Number(managed.id) < 1) {
-        throw new Error('Не найден управляемый inbound MAIN.');
+    const targets = [...(await this.activeMainPanelServers())].reverse();
+    if (!targets.length) throw new Error('В каскаде нет активного MAIN.');
+    await this.ensureMainPanelsReachable(targets);
+    const completed: ServerRecord[] = [];
+    try {
+      for (const target of targets) {
+        await this.withMainPanelApi(async (api) => {
+          const inbounds = await api.listInbounds();
+          const managed = inbounds.find((item) => item.remark === 'Cascade VPN Manager');
+          if (!managed || !Number.isInteger(Number(managed.id)) || Number(managed.id) < 1) {
+            throw new Error(`Не найден управляемый inbound MAIN (${target.label}).`);
+          }
+          await api.addClient(email, uuid, Number(managed.id), flow);
+        }, target.id);
+        completed.push(target);
       }
-      await api.addClient(email, uuid, Number(managed.id), flow);
-    });
+    } catch (error) {
+      for (const done of completed) {
+        await this.withMainPanelApi(async (api) => api.deleteClient(email), done.id).catch(() => undefined);
+      }
+      throw new Error(`Не удалось добавить клиента на все активные MAIN: ${safeError(error)}`);
+    }
     return this.getPanelClient(email);
   }
 
   async updatePanelClient(email: string, patch: ManagedClientPatch): Promise<void> {
-    await this.withMainPanelApi(async (api) => api.updateClient(email, patch));
+    const targets = [...(await this.activeMainPanelServers())].reverse();
+    if (!targets.length) throw new Error('В каскаде нет активного MAIN.');
+    await this.ensureMainPanelsReachable(targets);
+    const changed: ServerRecord[] = [];
+    try {
+      for (const target of targets) {
+        await this.withMainPanelApi(async (api) => api.updateClient(email, patch), target.id);
+        changed.push(target);
+      }
+    } catch (error) {
+      const done = changed.map((item) => `${item.label} (${item.host})`).join(', ');
+      throw new Error(`Не удалось обновить клиента на всех активных MAIN: ${safeError(error)}${done ? `. Изменение уже применено: ${done}` : ''}`);
+    }
   }
 
   async setPanelClientEnabled(email: string, enabled: boolean): Promise<void> {
@@ -2300,7 +2849,16 @@ export class DeployService {
   }
 
   async deletePanelClient(email: string): Promise<void> {
-    await this.withMainPanelApi(async (api) => api.deleteClient(email));
+    const targets = [...(await this.activeMainPanelServers())].reverse();
+    if (!targets.length) throw new Error('В каскаде нет активного MAIN.');
+    await this.ensureMainPanelsReachable(targets);
+    for (const target of targets) {
+      try {
+        await this.withMainPanelApi(async (api) => api.deleteClient(email), target.id);
+      } catch (error) {
+        throw new Error(`Не удалось удалить клиента на MAIN ${target.label} (${target.host}): ${safeError(error)}`);
+      }
+    }
     const cascadeId = this.store.getCascade()?.id;
     if (cascadeId) this.store.removeClientIpSessions(cascadeId, email);
   }
@@ -2311,22 +2869,19 @@ export class DeployService {
    * random base path, a strong password and fail2ban. The provider firewall
    * must still allow the panel port from the outside.
    */
-  async exposeMainPanel(): Promise<PanelAccess> {
+  async exposeMainPanel(mainId?: string): Promise<PanelAccess> {
     const cascade = this.store.getCascade();
     if (!cascade) throw new Error('Сначала сохраните конфигурацию MAIN и AUX в мастере «Новый каскад».');
-    const main = this.requireServer(cascade.mainServerId);
-    if (main.role !== 'main') throw new Error('Панель можно открыть только на сервере MAIN.');
-    if (!main.hostKeyFingerprint) throw new Error('Сначала подтвердите SSH host key MAIN.');
-
-    const ref = `${DEPLOY_SECRET_PREFIX}${cascade.id}`;
-    const raw = await this.secrets.get(ref);
-    if (!raw) throw new Error('Защищённый снапшот каскада не найден. Откройте прямой доступ после завершения Stage 2.');
-    let snapshot: DeploymentSecrets;
-    try { snapshot = JSON.parse(raw) as DeploymentSecrets; }
-    catch { throw new Error('Защищённый снапшот каскада повреждён. Прямой доступ к панели не изменён.'); }
-    if (snapshot.schema !== 1 || snapshot.cascadeId !== cascade.id || snapshot.mainServerId !== main.id) {
-      throw new Error('Снапшот каскада не соответствует текущим серверам. Прямой доступ к панели не изменён.');
+    const main = mainId ? this.requireServer(mainId) : this.requireServer(cascade.mainServerId);
+    if (main.role !== 'main' && main.role !== 'main-parallel') throw new Error('Панель можно открыть только на сервере MAIN.');
+    if (!main.hostKeyFingerprint) throw new Error(`Сначала подтвердите SSH host key MAIN (${main.label}).`);
+    let ctx: { ref: string; snapshot: DeploymentSecrets };
+    try {
+      ctx = await this.getMainSnapshotContext(cascade, main);
+    } catch (error) {
+      throw new Error(`Защищённый снапшот MAIN (${main.label}) не найден или повреждён. Прямой доступ к панели не изменён: ${safeError(error)}`);
     }
+    const { ref, snapshot } = ctx;
     const panelPort = snapshot.mainStage?.panelPort ?? snapshot.deployInfo?.panelPort ?? cascade.settings.panelPort;
     if (!Number.isInteger(panelPort) || panelPort < 20000 || panelPort > 60000) {
       throw new Error('В снапшоте отсутствует корректный порт панели MAIN.');
@@ -2337,25 +2892,32 @@ export class DeployService {
     const basePath = snapshot.panelWebBasePath.replace(/^\/+|\/+$/g, '');
     let certificate: 'letsencrypt-ip' | 'self-signed' = 'self-signed';
     try {
-      const { stdout: certResult } = await this.ssh.exec(main.id, `set -Eeuo pipefail
-systemctl is-active --quiet x-ui || { echo '3x-ui is not active' >&2; exit 11; }
+      const script = `set -Eeuo pipefail
+CURRENT_STEP='check-x-ui'
+panel_fail() { local rc="$1"; printf "CASCADE_PANEL_FAILED_STEP=%s\\nCASCADE_PANEL_EXIT_CODE=%s\\n" "$CURRENT_STEP" "$rc" >&2; exit "$rc"; }
+trap 'panel_fail $?' ERR
+systemctl is-active --quiet x-ui </dev/null || { echo '3x-ui is not active' >&2; panel_fail 11; }
 cert_mode=self-signed
 le_dir=/root/cert/ip
+CURRENT_STEP='certificate'
 if [[ -s "$le_dir/fullchain.pem" && -s "$le_dir/privkey.pem" ]]; then
   cert_mode=letsencrypt-ip
 elif command -v ss >/dev/null 2>&1 && ss -ltnH | grep -Eq '(:|\\]):80[[:space:]]'; then
   echo 'Port 80 busy; IP certificate skipped' >&2
 else
-  ufw allow 80/tcp >/dev/null 2>&1 || true
+  ufw allow 80/tcp </dev/null >/dev/null 2>&1 || true
   if [[ ! -x ~/.acme.sh/acme.sh ]]; then
-    curl -s https://get.acme.sh | sh >/dev/null 2>&1 || true
+    curl -s --max-time 30 https://get.acme.sh </dev/null | sh >/dev/null 2>&1 || true
   fi
   if [[ -x ~/.acme.sh/acme.sh ]]; then
-    ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt --force >/dev/null 2>&1 || true
-    if ~/.acme.sh/acme.sh --issue -d ${shellQuote(main.host)} --standalone --server letsencrypt --certificate-profile shortlived --days 6 --httpport 80 --force >/tmp/cascade-acme-ip.log 2>&1; then
+    CURRENT_STEP='acme-set-default-ca'
+    ~/.acme.sh/acme.sh --set-default-ca --server letsencrypt --force </dev/null >/dev/null 2>&1 || true
+    CURRENT_STEP='acme-issue'
+    if timeout 90 ~/.acme.sh/acme.sh --issue -d ${shellQuote(main.host)} --standalone --server letsencrypt --certificate-profile shortlived --days 6 --httpport 80 --force </dev/null >/tmp/cascade-acme-ip.log 2>&1; then
       mkdir -p "$le_dir"
-      if ~/.acme.sh/acme.sh --installcert --force -d ${shellQuote(main.host)} --key-file "$le_dir/privkey.pem" --fullchain-file "$le_dir/fullchain.pem" --reloadcmd 'systemctl restart x-ui' >/dev/null 2>&1; then
-        ~/.acme.sh/acme.sh --upgrade --auto-upgrade >/dev/null 2>&1 || true
+      CURRENT_STEP='acme-install-cert'
+      if timeout 60 ~/.acme.sh/acme.sh --installcert --force -d ${shellQuote(main.host)} --key-file "$le_dir/privkey.pem" --fullchain-file "$le_dir/fullchain.pem" --reloadcmd 'systemctl restart x-ui </dev/null' </dev/null >/dev/null 2>&1; then
+        ~/.acme.sh/acme.sh --upgrade --auto-upgrade </dev/null >/dev/null 2>&1 || true
         chmod 600 "$le_dir/privkey.pem"
         chmod 644 "$le_dir/fullchain.pem"
         [[ -s "$le_dir/fullchain.pem" && -s "$le_dir/privkey.pem" ]] && cert_mode=letsencrypt-ip
@@ -2363,22 +2925,27 @@ else
     fi
   fi
 fi
+CURRENT_STEP='configure-certificate'
 cert_file="$le_dir/fullchain.pem"
 key_file="$le_dir/privkey.pem"
 if [[ "$cert_mode" != letsencrypt-ip ]]; then
   cert_file=/etc/x-ui/cascade-panel.crt
   key_file=/etc/x-ui/cascade-panel.key
   openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 \\
-    -subj ${shellQuote(`/CN=${main.host}`)} -keyout "$key_file" -out "$cert_file" >/dev/null 2>&1
+    -subj ${shellQuote(`/CN=${main.host}`)} -keyout "$key_file" -out "$cert_file" </dev/null >/dev/null 2>&1
   chmod 600 "$key_file"
   chmod 644 "$cert_file"
 fi
-/usr/local/x-ui/x-ui setting -listenIP 0.0.0.0 >/dev/null
-if ! /usr/local/x-ui/x-ui setting -webCert "$cert_file" -webCertKey "$key_file" >/dev/null 2>&1; then
-  /usr/local/x-ui/x-ui cert -webCert "$cert_file" -webCertKey "$key_file" >/dev/null
+CURRENT_STEP='configure-panel'
+/usr/local/x-ui/x-ui setting -listenIP 0.0.0.0 </dev/null >/dev/null
+if ! /usr/local/x-ui/x-ui setting -webCert "$cert_file" -webCertKey "$key_file" </dev/null >/dev/null 2>&1; then
+  /usr/local/x-ui/x-ui cert -webCert "$cert_file" -webCertKey "$key_file" </dev/null >/dev/null
 fi
-ufw allow ${panelPort}/tcp >/dev/null 2>&1 || true
-systemctl restart x-ui
+CURRENT_STEP='open-ufw'
+ufw allow ${panelPort}/tcp </dev/null >/dev/null 2>&1 || true
+CURRENT_STEP='restart-x-ui'
+systemctl restart x-ui </dev/null
+CURRENT_STEP='wait-listener'
 for i in $(seq 1 30); do
   ss -ltnH | grep -E '(0\\.0\\.0\\.0|\\*|\\[::\\]):${panelPort}[[:space:]]' >/dev/null && break
   sleep 1
@@ -2386,17 +2953,29 @@ done
 if ! ss -ltnH | grep -E '(0\\.0\\.0\\.0|\\*|\\[::\\]):${panelPort}[[:space:]]' >/dev/null; then
   set +o pipefail
   active_state=$(systemctl is-active x-ui 2>/dev/null || echo unknown)
-  listen_state=$(ss -ltnH | grep -F ":${panelPort}" | head -n 3 | tr '\n' ' ')
-  listen_setting=$(/usr/local/x-ui/x-ui setting -getListen true 2>/dev/null | grep -E 'listenIP|^0\.0\.0\.0|^127\.' | tail -n 1 || true)
-  cert_setting=$(/usr/local/x-ui/x-ui setting -getCert true 2>/dev/null | grep -E '^cert:|^key:' | tail -n 2 | tr '\n' ' ' || true)
-  journal_error=$(journalctl -u x-ui -n 15 --no-pager 2>/dev/null | grep -Ei 'error|fail|panic|listen|cert' | tail -n 3 | tr '\n' ' ')
+  listen_state=$(ss -ltnH | grep -F ":${panelPort}" | head -n 3 | tr '\\n' ' ')
+  listen_setting=$(/usr/local/x-ui/x-ui setting -getListen true </dev/null 2>/dev/null | grep -E 'listenIP|^0\\.0\\.0\\.0|^127\\.' | tail -n 1 || true)
+  cert_setting=$(/usr/local/x-ui/x-ui setting -getCert true </dev/null 2>/dev/null | grep -E '^cert:|^key:' | tail -n 2 | tr '\\n' ' ' || true)
+  journal_error=$(journalctl -u x-ui -n 15 --no-pager 2>/dev/null | grep -Ei 'error|fail|panic|listen|cert' | tail -n 3 | tr '\\n' ' ')
   echo "Panel not public: x-ui=$active_state listen=[$listen_state] setting=[$listen_setting] cert=[$cert_setting] journal=[$journal_error]" >&2
-  exit 12
+  panel_fail 12
 fi
-code=$(curl -ksS -o /dev/null -w '%{http_code}' --max-time 5 https://127.0.0.1:${panelPort}/${basePath}/ || true)
-[[ "$code" == 200 || "$code" == 302 ]] || { echo "Panel HTTPS endpoint did not respond (HTTP \${code:-none})" >&2; exit 13; }
-echo "PANEL_PUBLIC_OK mode=$cert_mode"`, 180000);
-      certificate = /mode=letsencrypt-ip/.test(certResult) ? 'letsencrypt-ip' : 'self-signed';
+CURRENT_STEP='verify-https'
+code=$(curl -ksS -o /dev/null -w '%{http_code}' --max-time 5 https://127.0.0.1:${panelPort}/${basePath}/ </dev/null || true)
+[[ "$code" == 200 || "$code" == 302 ]] || { echo "Panel HTTPS endpoint did not respond (HTTP \${code:-none})" >&2; panel_fail 13; }
+echo "PANEL_PUBLIC_OK mode=$cert_mode"`;
+      const certRun = await this.ssh.execScript(main.id, script, 180000, { allowNonZeroExit: true });
+      const combined = `${certRun.stdout}\n${certRun.stderr}`;
+      if (certRun.code !== 0 || !combined.includes('PANEL_PUBLIC_OK')) {
+        const step = certRun.stderr.match(/^CASCADE_PANEL_FAILED_STEP=([^\r\n]+)$/m)?.[1] ?? '';
+        const cleanErr = certRun.stderr
+          .replace(/^CASCADE_PANEL_(?:FAILED_STEP|EXIT_CODE)=.*\r?\n?/gm, '')
+          .trim();
+        const cleanOut = certRun.stdout.replace(/^PANEL_PUBLIC_OK.*$/gm, '').trim();
+        const detail = (cleanErr || cleanOut || 'нет вывода').replace(/\s+/g, ' ').slice(-400);
+        throw new Error(`Шаг «${step || 'выполнение'}», код ${certRun.code === null || certRun.code === undefined ? 'неизвестен' : certRun.code}: ${detail}`);
+      }
+      certificate = /mode=letsencrypt-ip/.test(combined) ? 'letsencrypt-ip' : 'self-signed';
     } catch (error) {
       const message = `Не удалось открыть прямой доступ к панели MAIN: ${safeError(error)}`;
       this.store.addEvent('error', 'Панель 3x-ui: ошибка прямого доступа', message);
@@ -2412,7 +2991,7 @@ echo "PANEL_PUBLIC_OK mode=$cert_mode"`, 180000);
     const certNote = certificate === 'letsencrypt-ip'
       ? "Используется доверенный IP-сертификат Let's Encrypt (auto-renew через acme.sh)."
       : 'Используется самоподписанный сертификат — браузер покажет предупреждение. Для доверенного сертификата откройте TCP 80 и повторите операцию.';
-    const warning = `Панель 3x-ui открыта для прямого HTTPS-доступа: ${url}. ${certNote} Не забудьте открыть TCP ${panelPort} в firewall провайдера, иначе доступ извне не будет работать.`;
+    const warning = `Панель 3x-ui (${main.label}, ${main.host}) открыта для прямого HTTPS-доступа: ${url}. ${certNote} Не забудьте открыть TCP ${panelPort} в firewall провайдера, иначе доступ извне не будет работать.`;
     this.store.addEvent(certificate === 'letsencrypt-ip' ? 'success' : 'warning', 'Панель 3x-ui открыта напрямую', warning);
     this.emit('panel-public', 'success', warning);
     return { url, panelPort, panelBasePath: basePath, username: snapshot.panelUsername, password: snapshot.panelPassword, certificate };
@@ -2583,7 +3162,7 @@ echo "CASCADE_XRAY_VERSION=$detected_version"
   }
 
   private async installMain(main: ServerRecord, panelPort: number, snapshot: DeploymentSecrets): Promise<void> {
-    const probe = await this.ssh.exec(main.id, `if command -v x-ui >/dev/null 2>&1 || test -x /usr/local/x-ui/x-ui; then echo XUI_PRESENT=yes; else echo XUI_PRESENT=no; fi; if ss -ltnH | grep -E '[:.]${panelPort}[[:space:]]' >/dev/null; then echo PANEL_PORT_BUSY=yes; else echo PANEL_PORT_BUSY=no; fi`, 15000);
+    const probe = await this.ssh.exec(main.id, `if command -v x-ui >/dev/null 2>&1 || test -x /usr/local/x-ui/x-ui; then echo XUI_PRESENT=yes; else echo XUI_PRESENT=no; fi; if ss -ltnH | grep -E '[:.]${panelPort}[[:space:]]' >/dev/null; then echo PANEL_PORT_BUSY=yes; else echo PANEL_PORT_BUSY=no; fi`, 30000);
     const present = /XUI_PRESENT=yes/.test(probe.stdout);
     if (/PANEL_PORT_BUSY=yes/.test(probe.stdout) && !present) throw new Error(`Порт панели ${panelPort} занят неизвестным процессом на MAIN.`);
     const installScript = `#!/usr/bin/env bash
@@ -2645,7 +3224,7 @@ output=$("$bin" version 2>&1 || true)
 version=$(printf '%s\\n' "$output" | head -n 1 | grep -Eo 'v?[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 1 | sed 's/^v//' || true)
 if [ -z "$version" ]; then echo 'Could not parse current MAIN Xray version' >&2; exit 48; fi
 printf 'PANEL_XRAY_VERSION=%s\\n' "$version"`;
-    const { stdout } = await this.ssh.exec(main.id, script, 15000);
+    const { stdout } = await this.ssh.exec(main.id, script, 30000);
     const value = stdout.match(/^PANEL_XRAY_VERSION=([^\r\n]+)/m)?.[1];
     if (!value || value === 'missing') return null;
     return value;
@@ -2768,10 +3347,11 @@ printf '%s\\n' "$out" | grep -Ei 'failed|error|invalid|cannot|not found' | tail 
     aux: ServerRecord,
     settings: CascadeRecord['settings'],
     snapshot: DeploymentSecrets,
-    mainIp: string
+    mainIp: string,
+    allowedMainIps: string[] = [mainIp]
   ): Promise<{ auxEgressIp: string; clientChainIp: string }> {
     await this.verifyAux(aux, settings.auxPort);
-    await this.verifyAuxFirewall(aux, mainIp, settings.auxPort);
+    await this.verifyAuxFirewall(aux, allowedMainIps.length > 1 ? allowedMainIps : mainIp, settings.auxPort);
     await this.verifyMainToAux(main, aux, settings.auxPort, settings.auxSni);
     await this.verifyMainClientListener(main, settings.clientPort);
     const firewall = await this.ssh.exec(main.id, buildMainClientFirewallVerificationScript(settings.clientPort), 15000);
@@ -2848,10 +3428,142 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
     if (!stdout.includes(`XRAY_VERSION=${expected}`)) throw new Error(`На AUX не подтверждена закреплённая версия Xray ${XRAY_VERSION} или сервисный пользователь. ${stdout.slice(0, 300)}`);
   }
 
-  private async verifyAuxFirewall(aux: ServerRecord, mainIp: string, auxPort: number): Promise<void> {
-    const script = buildAuxFirewallVerificationScript(mainIp, auxPort);
-    const { stdout } = await this.ssh.exec(aux.id, script, 15000);
+  private async verifyAuxFirewall(aux: ServerRecord, mainIps: string | string[], auxPort: number): Promise<void> {
+    const normalized = (Array.isArray(mainIps) ? mainIps : [mainIps]).map((ip) => ip.trim()).filter(Boolean);
+    if (!normalized.length) throw new Error('Не задан IP-адрес MAIN для проверки firewall AUX.');
+    const script = buildAuxFirewallVerificationScript(normalized.length === 1 ? normalized[0]! : normalized, auxPort);
+    const { stdout } = await this.ssh.exec(aux.id, script, 30000);
     if (!stdout.includes('AUX_FIREWALL_OK')) throw new Error('Firewall AUX не подтверждён.');
+  }
+
+  /** Panel/deploy details of a connected parallel MAIN (for display in the UI). */
+  async getParallelMainDeployInfo(serverId: string): Promise<DeployInfo | null> {
+    const cascade = this.store.getCascade();
+    if (!cascade) return null;
+    const server = this.store.getServer(serverId);
+    if (!server || server.role !== 'main-parallel') return null;
+    const raw = await this.secrets.get(parallelMainSecretRef(cascade.id, serverId)).catch(() => undefined);
+    if (!raw) return null;
+    try {
+      const snapshot = JSON.parse(raw) as DeploymentSecrets;
+      if (
+        snapshot.schema !== 1 ||
+        snapshot.cascadeId !== cascade.id ||
+        snapshot.mainServerId !== serverId ||
+        snapshot.auxServerId !== cascade.auxServerId
+      ) return null;
+      if (snapshot.stage3?.status !== 'ready' && snapshot.deployInfo?.status !== 'ready') return null;
+      return snapshot.deployInfo ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** IDs of parallel MAINs that are actually attached (have a ready snapshot), not merely SSH-reachable. */
+  async connectedParallelMainIds(): Promise<string[]> {
+    const cascade = this.store.getCascade();
+    if (!cascade) return [];
+    return (await this.activeParallelMains(cascade)).map((server) => server.id);
+  }
+
+  /** Parallel MAINs that have completed activation and still belong to the active cascade. */
+  private async activeParallelMains(cascade: CascadeRecord): Promise<ServerRecord[]> {
+    const result: ServerRecord[] = [];
+    for (const server of this.store.listServers().filter((item) => item.role === 'main-parallel')) {
+      const ref = parallelMainSecretRef(cascade.id, server.id);
+      const raw = await this.secrets.get(ref).catch(() => undefined);
+      if (!raw) continue;
+      try {
+        const snapshot = JSON.parse(raw) as DeploymentSecrets;
+        if (
+          snapshot.schema === 1 &&
+          snapshot.cascadeId === cascade.id &&
+          snapshot.mainServerId === server.id &&
+          snapshot.auxServerId === cascade.auxServerId &&
+          (snapshot.stage3?.status === 'ready' || snapshot.deployInfo?.status === 'ready')
+        ) {
+          result.push(server);
+        }
+      } catch {
+        /* malformed parallel snapshot is ignored until redeployed */
+      }
+    }
+    return result.sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  private async assertNoParallelMains(action: string): Promise<void> {
+    const cascade = this.store.getCascade();
+    if (!cascade) return;
+    const parallels = await this.activeParallelMains(cascade);
+    if (parallels.length) {
+      throw new Error(
+        `${action} недоступно, пока к AUX подключены параллельные MAIN: ${parallels.map((item) => `${item.label} (${item.host})`).join(', ')}. ` +
+        'Удалите их записи на странице «Серверы» (это отключит их от AUX), выполните операцию и при необходимости подключите параллельные MAIN заново.',
+      );
+    }
+  }
+
+  /** Snapshots of the primary MAIN and every connected parallel MAIN. */
+  private async activeMainContexts(
+    cascade: CascadeRecord
+  ): Promise<Array<{ main: ServerRecord; ref: string; snapshot: DeploymentSecrets; primary: boolean }>> {
+    const primary = this.requireServer(cascade.mainServerId);
+    if (primary.role !== 'main') throw new Error('В каскаде не найден активный MAIN.');
+    const mains = [primary, ...(await this.activeParallelMains(cascade))];
+    const contexts: Array<{ main: ServerRecord; ref: string; snapshot: DeploymentSecrets; primary: boolean }> = [];
+    for (const item of mains) {
+      const isPrimary = item.id === primary.id;
+      const ref = isPrimary ? `${DEPLOY_SECRET_PREFIX}${cascade.id}` : parallelMainSecretRef(cascade.id, item.id);
+      const raw = await this.secrets.get(ref);
+      if (!raw) {
+        if (isPrimary) continue;
+        throw new Error(`Снапшот параллельного MAIN ${item.label} не найден.`);
+      }
+      let snapshot: DeploymentSecrets;
+      try { snapshot = JSON.parse(raw) as DeploymentSecrets; }
+      catch { throw new Error(`Защищённый снапшот MAIN ${item.label} повреждён.`); }
+      if (snapshot.schema !== 1 || snapshot.cascadeId !== cascade.id || snapshot.mainServerId !== item.id || snapshot.auxServerId !== cascade.auxServerId) {
+        throw new Error(`Снапшот MAIN ${item.label} не соответствует текущему составу каскада.`);
+      }
+      contexts.push({ main: item, ref, snapshot, primary: isPrimary });
+    }
+    return contexts;
+  }
+
+  /**
+   * Resolve the exact AUX-side allow list: every active MAIN plus an optional
+   * MAIN that is currently being attached (its snapshot is not active yet).
+   */
+  private async resolveAuxAllowedMainIps(
+    aux: ServerRecord,
+    targetMainIp: string,
+    targetMain?: ServerRecord
+  ): Promise<string[]> {
+    const cascade = this.store.getCascade();
+    if (!cascade) return [targetMainIp];
+    const servers: ServerRecord[] = [];
+    const primary = this.store.getServer(cascade.mainServerId);
+    if (primary && primary.role === 'main') servers.push(primary);
+    for (const parallel of await this.activeParallelMains(cascade)) {
+      if (!servers.some((item) => item.id === parallel.id)) servers.push(parallel);
+    }
+    if (targetMain && !servers.some((item) => item.id === targetMain.id)) servers.push(targetMain);
+    const ips: string[] = [];
+    for (const server of servers) {
+      const ip = server.id === targetMain?.id && isIP(targetMainIp) ? targetMainIp : await this.resolvePeerIp(server, aux);
+      if (!isIP(ip)) throw new Error(`Не удалось определить IP активного MAIN (${server.host}) с AUX.`);
+      if (!ips.includes(ip)) ips.push(ip);
+    }
+    if (!ips.includes(targetMainIp)) ips.unshift(targetMainIp);
+    return ips;
+  }
+
+  private async syncAuxFirewallForMains(aux: ServerRecord, mainIps: string[], auxPort: number): Promise<void> {
+    const result = await this.ssh.execScript(aux.id, buildAuxFirewallSyncScript(mainIps, auxPort), 30000, { allowNonZeroExit: true });
+    if (result.code !== 0 || !result.stdout.includes('AUX_FIREWALL_SYNCED=1')) {
+      throw new Error(`Не удалось синхронизировать firewall AUX для активных MAIN: ${safeError(result.stderr || result.stdout || 'нет ответа')}`);
+    }
+    await this.verifyAuxFirewall(aux, mainIps, auxPort);
   }
 
   /**
@@ -2864,24 +3576,72 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
     const target = sniHostnameSchema.parse(rawTarget);
     const cascade = this.store.getCascade();
     if (!cascade) throw new Error('Сначала сохраните конфигурацию MAIN и AUX в мастере «Новый каскад».');
-    const main = this.requireServer(cascade.mainServerId);
-    if (main.role !== 'main' || !main.hostKeyFingerprint) throw new Error('Cover target можно изменить только на подтверждённом MAIN.');
+    const primary = this.requireServer(cascade.mainServerId);
+    const aux = this.requireServer(cascade.auxServerId);
+    if (primary.role !== 'main' || !primary.hostKeyFingerprint) throw new Error('Cover target можно изменить только на подтверждённом MAIN.');
+    if (aux.role !== 'aux') throw new Error('Роль AUX в каскаде не соответствует AUX.');
+    const contexts = await this.activeMainContexts(cascade);
+    const readyContexts = contexts.filter((ctx) =>
+      ctx.snapshot.mainStage?.status === 'ready' || ctx.snapshot.deployInfo?.status === 'ready'
+    );
+    if (!readyContexts.length) throw new Error('В каскаде нет готового MAIN для изменения cover target.');
     // Restoring the original client SNI needs no probe: that domain was already known to work.
     if (target !== cascade.settings.clientSni) {
-      const probe = await this.probeSni(main.id, target);
-      if (!probe.ok) throw new Error(`Cover target не применён: ${probe.message}`);
+      for (const ctx of readyContexts) {
+        const probe = await this.probeSni(ctx.main.id, target);
+        if (!probe.ok) {
+          throw new Error(`Cover target не применён: MAIN ${ctx.main.label} (${ctx.main.host}): ${probe.message}`);
+        }
+      }
     }
-    const aux = this.requireServer(cascade.auxServerId);
+
+    const applied: Array<{ main: ServerRecord; previousTarget: string }> = [];
+    let primaryPrevious = '';
+    try {
+      for (const ctx of readyContexts) {
+        const result = await this.applyClientCoverTargetOnMain(ctx.main, cascade, aux, target);
+        if (ctx.primary) primaryPrevious = result.previousTarget;
+        applied.push({ main: ctx.main, previousTarget: result.previousTarget });
+      }
+    } catch (error) {
+      const rollbackErrors: string[] = [];
+      for (const item of applied.reverse()) {
+        try {
+          await this.applyClientCoverTargetOnMain(item.main, cascade, aux, item.previousTarget);
+        } catch (rollbackError) {
+          rollbackErrors.push(`${item.main.label}: ${safeError(rollbackError)}`);
+        }
+      }
+      if (rollbackErrors.length) {
+        throw new Error(`Cover target не применён на всех MAIN (${safeError(error)}); откат не подтверждён: ${rollbackErrors.join('; ')}.`);
+      }
+      throw error;
+    }
+    const nextSettings = { ...cascade.settings, clientCoverTarget: target };
+    const saved = this.store.saveCascade(cascade.mainServerId, cascade.auxServerId, nextSettings);
+    this.store.updateCascadeStatus(saved.id, cascade.status);
+    const hosts = readyContexts.map((ctx) => ctx.main.host).join(', ');
+    const suffix = readyContexts.length > 1 ? ` на всех MAIN (${hosts})` : '';
+    this.store.addEvent('success', 'Cover target MAIN', `Reality target заменён${suffix} на ${target}:443. SNI клиента ${cascade.settings.clientSni}, UUID, ключи и shortId не изменены — клиентам обновлять ссылку не нужно.`);
+    return { previousTarget: primaryPrevious, target, sni: cascade.settings.clientSni };
+  }
+
+  private async applyClientCoverTargetOnMain(
+    main: ServerRecord,
+    cascade: CascadeRecord,
+    aux: ServerRecord,
+    target: string
+  ): Promise<{ previousTarget: string; target: string; sni: string }> {
     return this.withMainPanelApi(async (api, snapshot) => {
       const inbounds = await api.listInbounds();
       const current = inbounds.find((item) => item.remark === 'Cascade VPN Manager');
       if (!current || !Number.isInteger(Number(current.id)) || Number(current.id) < 1) {
-        throw new Error('В 3x-ui не найден управляемый клиентский inbound. Cover target не изменён.');
+        throw new Error(`В 3x-ui MAIN ${main.label} не найден управляемый клиентский inbound. Cover target не изменён.`);
       }
       const inboundId = Number(current.id);
       const sni = readManagedInboundSni(current);
       if (!sni || sni !== cascade.settings.clientSni) {
-        throw new Error(`SNI в client inbound MAIN (${sni || 'не определён'}) не совпадает с сохранённым. Cover target не изменён.`);
+        throw new Error(`SNI в client inbound MAIN ${main.label} (${sni || 'не определён'}) не совпадает с сохранённым. Cover target не изменён.`);
       }
       const previousTarget = readManagedInboundTarget(current);
       const expectation = (targetHost: string) => ({
@@ -2905,7 +3665,7 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
         const verifiedList = await api.listInbounds();
         const verified = verifiedList.find((item) => Number(item.id) === inboundId);
         if (!verified) {
-          throwError('После изменения cover target inbound MAIN пропал из 3x-ui.');
+          throwError(`После изменения cover target inbound MAIN ${main.label} пропал из 3x-ui.`);
         }
         assertManagedInboundCompatible(verified as Record<string, unknown>, expectation(target));
         const assembled = await api.getAssembledConfig();
@@ -2924,21 +3684,17 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
             const rollbackList = await api.listInbounds();
             const rolledBack = rollbackList.find((item) => Number(item.id) === inboundId);
             if (!rolledBack) {
-              throwError('inbound не найден после отката');
+              throwError(`inbound MAIN ${main.label} не найден после отката`);
             }
             assertManagedInboundCompatible(rolledBack as Record<string, unknown>, expectation(previousTarget));
           } catch (rollbackError) {
-            throw new Error(`Cover target не подтверждён (${safeError(error)}); автоматический откат также не подтверждён (${safeError(rollbackError)}).`);
+            throw new Error(`Cover target MAIN ${main.label} не подтверждён (${safeError(error)}); автоматический откат также не подтверждён (${safeError(rollbackError)}).`);
           }
         }
         throw error;
       }
-      const nextSettings = { ...cascade.settings, clientCoverTarget: target };
-      const saved = this.store.saveCascade(main.id, cascade.auxServerId, nextSettings);
-      this.store.updateCascadeStatus(saved.id, cascade.status);
-      this.store.addEvent('success', 'Cover target MAIN', `Reality target заменён на ${target}:443. SNI клиента ${sni}, UUID, ключи и shortId не изменены — клиентам обновлять ссылку не нужно.`);
       return { previousTarget, target, sni };
-    });
+    }, main.id);
   }
 
   /** Persist the pool in the local profile and on MAIN without touching other form fields. */
@@ -2960,24 +3716,30 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
     if (!cascade) return false;
     const main = this.store.getServer(cascade.mainServerId);
     if (!main || !main.hostKeyFingerprint) return false;
-    let syncError = '';
-    try {
-      const base = resolveCoverTargetCandidates({
-        coverTargetCandidates: candidatesOverride?.length
-          ? candidatesOverride
-          : cascade.settings.coverTargetCandidates,
-        clientSni: cascade.settings.clientSni
-      });
-      const result = await this.ssh.execScript(main.id, buildCoverPoolSyncScript(base), 20000);
-      if (!result.stdout.includes('CASCADE_COVER_POOL_SAVED=1')) {
-        syncError = 'сервер не подтвердил запись pool.json';
-      } else {
-        return true;
+    const base = resolveCoverTargetCandidates({
+      coverTargetCandidates: candidatesOverride?.length
+        ? candidatesOverride
+        : cascade.settings.coverTargetCandidates,
+      clientSni: cascade.settings.clientSni
+    });
+    const mains = [main, ...(await this.activeParallelMains(cascade).catch(() => [] as ServerRecord[]))];
+    const errors: string[] = [];
+    for (const target of mains) {
+      if (!target.hostKeyFingerprint) {
+        errors.push(`${target.label}: SSH host key не подтверждён`);
+        continue;
       }
-    } catch (error) {
-      syncError = safeError(error);
+      try {
+        const result = await this.ssh.execScript(target.id, buildCoverPoolSyncScript(base), 20000);
+        if (!result.stdout.includes('CASCADE_COVER_POOL_SAVED=1')) {
+          errors.push(`${target.label}: сервер не подтвердил запись pool.json`);
+        }
+      } catch (error) {
+        errors.push(`${target.label}: ${safeError(error)}`);
+      }
     }
-    this.store.addEvent('warning', 'Пул SNI на MAIN', `Не удалось сохранить пул на сервере: ${syncError}`);
+    if (!errors.length) return true;
+    this.store.addEvent('warning', 'Пул SNI на MAIN', `Не удалось сохранить пул на всех MAIN: ${errors.join('; ')}`);
     return false;
   }
 
@@ -2991,11 +3753,12 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
     server: ServerRecord,
     cascadeId: string,
     publicKey: string,
-    helperScript: string
+    helperScript: string,
+    agentId?: string
   ): Promise<void> {
     const result = await this.ssh.execScript(
       server.id,
-      buildCoverAutoAuxSetupScript({ cascadeId, publicKey, helperScript }),
+      buildCoverAutoAuxSetupScript({ cascadeId, ...(agentId ? { agentId } : {}), publicKey, helperScript }),
       30000
     );
     if (!result.stdout.includes('CASCADE_AUX_AGENT_SETUP=1')) {
@@ -3210,12 +3973,10 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
     if (main.role !== 'main' || !main.hostKeyFingerprint) throw new Error('Агент устанавливается только на подтверждённый MAIN.');
     const aux = this.requireServer(cascade.auxServerId);
     if (aux.role !== 'aux' || !aux.hostKeyFingerprint) throw new Error('Для управления SNI AUX сначала подтвердите SSH host key AUX.');
-    const ref = `${DEPLOY_SECRET_PREFIX}${cascade.id}`;
-    const raw = await this.secrets.get(ref);
-    if (!raw) throw new Error('Защищённый снапшот каскада не найден. Сначала завершите Stage 3.');
-    let snapshot: DeploymentSecrets;
-    try { snapshot = JSON.parse(raw) as DeploymentSecrets; }
-    catch { throw new Error('Защищённый снапшот каскада повреждён.'); }
+    const contexts = await this.activeMainContexts(cascade);
+    const primaryContext = contexts.find((ctx) => ctx.primary);
+    if (!primaryContext) throw new Error('Защищённый снапшот каскада не найден. Сначала завершите Stage 3.');
+    const snapshot = primaryContext.snapshot;
     if (!snapshot.panelUsername || !snapshot.panelPassword || !snapshot.panelWebBasePath || !snapshot.clientUuid || !snapshot.clientPublicKey || !snapshot.clientShortId) {
       throw new Error('В снапшоте отсутствуют данные, необходимые для агента авто-замены.');
     }
@@ -3224,15 +3985,24 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
     }
     const panelPort = snapshot.mainStage?.panelPort ?? snapshot.deployInfo?.panelPort ?? cascade.settings.panelPort;
     if (!Number.isInteger(panelPort)) throw new Error('Не удалось определить порт панели MAIN.');
+    const parallelReady = contexts.filter((ctx) =>
+      !ctx.primary &&
+      (ctx.snapshot.stage3?.status === 'ready' || ctx.snapshot.deployInfo?.status === 'ready')
+    );
+    const multiMain = parallelReady.length > 0;
     const candidates = resolveCoverTargetCandidates(cascade.settings);
     const originalTarget = preserved?.originalTarget || cascade.settings.clientSni;
     const currentTarget = currentTargetOverride ?? cascade.settings.clientCoverTarget ?? originalTarget;
     const originalAuxSni = preserved?.originalAuxSni || cascade.settings.auxSni;
     const preservedAuxSni = preserved?.currentAuxSni || cascade.settings.auxSni;
     const appSettings = this.store.getSettings();
-    const failoverEnabled = typeof autoFailoverAuxOverride === 'boolean'
+    let failoverEnabled = typeof autoFailoverAuxOverride === 'boolean'
       ? autoFailoverAuxOverride
       : appSettings.autoFailoverAux === true;
+    if (multiMain && failoverEnabled) {
+      failoverEnabled = false;
+      this.store.addEvent('warning', 'Авто-замена cover target', 'Автоматическое переключение резервного AUX отключено: в режиме нескольких MAIN оно не поддерживается. Cover target и SNI AUX синхронизируются между всеми MAIN.');
+    }
     const helperScript = buildCoverAutoAuxHelperScript(cascade.settings.auxPort);
 
     // Create/keep the restricted key on MAIN and authorize the helper on the
@@ -3256,7 +4026,7 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
 
     const knownHostLines = [activeKnownHostLine.trim()];
     const standbyConfigs: CoverAutoStandby[] = [];
-    for (const standby of this.coverAutoStandbyServers(aux.id)) {
+    for (const standby of multiMain ? [] : this.coverAutoStandbyServers(aux.id)) {
       try {
         const knownHostLine = await this.ssh.hostKnownHostsLine(standby.id);
         let access = await this.probeCoverAutoAuxHelper(main.id, standby, knownHostLine);
@@ -3338,6 +4108,114 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
     if (!result.stdout.includes('CASCADE_COVER_AUTO_INSTALLED=1')) {
       throw new Error(`Установка агента на MAIN не подтверждена: ${safeError(result.stderr || result.stdout || 'нет ответа')}`);
     }
+    const installedMains: ServerRecord[] = [main];
+    try {
+      for (const ctx of parallelReady) {
+        const extra = ctx.main;
+        const extraSnapshot = ctx.snapshot;
+        if (!extra.hostKeyFingerprint) throw new Error(`SSH host key параллельного MAIN ${extra.label} не подтверждён.`);
+        if (!extraSnapshot.panelUsername || !extraSnapshot.panelPassword || !extraSnapshot.panelWebBasePath ||
+            !extraSnapshot.clientUuid || !extraSnapshot.clientPublicKey || !extraSnapshot.clientShortId ||
+            !extraSnapshot.auxUuid || !extraSnapshot.auxPublicKey || !extraSnapshot.auxShortId) {
+          throw new Error(`В снапшоте параллельного MAIN ${extra.label} отсутствуют данные для агента.`);
+        }
+        const extraPanelPort = extraSnapshot.mainStage?.panelPort ?? extraSnapshot.deployInfo?.panelPort ?? cascade.settings.panelPort;
+        if (!Number.isInteger(extraPanelPort)) throw new Error(`Не удалось определить порт панели параллельного MAIN ${extra.label}.`);
+        const extraKeyResult = await this.ssh.execScript(extra.id, buildCoverAutoAuxKeyScript(), 30000);
+        const extraPublicKey = extraKeyResult.stdout.match(/^CASCADE_AUX_PUBLIC_KEY=(.+)$/m)?.[1]?.trim() ?? '';
+        if (!/^ssh-ed25519 [A-Za-z0-9+/=]{20,200}$/.test(extraPublicKey)) {
+          throw new Error(`Не удалось создать SSH-ключ агента на ${extra.label}: ${safeError(extraKeyResult.stderr || extraKeyResult.stdout || 'нет ответа')}`);
+        }
+        const extraAgentId = `${cascade.id}-${extra.id}`;
+        await this.setupCoverAutoAuxHelper(aux, cascade.id, extraPublicKey, helperScript, extraAgentId);
+        // Mark as touched before probing so a failed probe also removes its AUX key.
+        installedMains.push(extra);
+        const extraAccess = await this.probeCoverAutoAuxHelper(extra.id, aux, activeKnownHostLine);
+        if (!extraAccess.ok) {
+          throw new Error(`Ограниченный помощник SNI AUX не подтвердил доступ с параллельного MAIN ${extra.label}: ${extraAccess.error}`);
+        }
+        const extraConfig: CoverAutoConfigInput = {
+          panelPort: extraPanelPort,
+          basePath: extraSnapshot.panelWebBasePath,
+          username: extraSnapshot.panelUsername,
+          password: extraSnapshot.panelPassword,
+          clientPort: extraSnapshot.mainStage?.clientPort ?? cascade.settings.clientPort,
+          clientUuid: extraSnapshot.clientUuid,
+          clientPublicKey: extraSnapshot.clientPublicKey,
+          clientShortId: extraSnapshot.clientShortId,
+          clientSni: cascade.settings.clientSni,
+          originalTarget,
+          currentTarget,
+          auxServerId: aux.id,
+          auxHost: aux.host,
+          auxPort: cascade.settings.auxPort,
+          auxSshPort: aux.sshPort,
+          auxSshUser: aux.sshUser,
+          auxUuid: extraSnapshot.auxUuid,
+          auxPublicKey: extraSnapshot.auxPublicKey,
+          auxShortId: extraSnapshot.auxShortId,
+          originalAuxSni,
+          currentAuxSni: extraAccess.sni || preservedAuxSni,
+          autoFailoverAux: false,
+          standbys: [],
+          candidates,
+          intervalSec
+        };
+        const extraState = {
+          currentTarget,
+          originalTarget,
+          currentAuxSni: extraAccess.sni || preservedAuxSni,
+          originalAuxSni,
+          auxServerId: aux.id,
+          auxHost: aux.host,
+          auxPort: cascade.settings.auxPort,
+          auxSshPort: aux.sshPort,
+          auxSshUser: aux.sshUser,
+          auxEgressIp: extraAccess.egressIp
+        };
+        const extraFiles: Record<string, string> = {
+          'config.json': buildCoverAutoConfig(extraConfig),
+          'pool.json': buildCoverPoolBody(candidates),
+          'state.json': JSON.stringify(extraState, null, 2),
+          'e2e.sh': buildCoverAutoE2eScript(extraConfig),
+          'e2e_aux.sh': buildCoverAutoAuxE2eScript(extraConfig),
+          'probe.sh': buildCoverAutoGenericProbeScript(),
+          'aux_known_hosts': activeKnownHostLine.trim() + '\n',
+          'agent.py': buildCoverAutoAgentScript()
+        };
+        const extraInstall = await this.ssh.execScript(extra.id, buildCoverAutoInstallScript(extraFiles), 90000);
+        if (!extraInstall.stdout.includes('CASCADE_COVER_AUTO_INSTALLED=1')) {
+          throw new Error(`Установка агента на параллельный MAIN ${extra.label} не подтверждена: ${safeError(extraInstall.stderr || extraInstall.stdout || 'нет ответа')}`);
+        }
+      }
+    } catch (error) {
+      const rollbackErrors: string[] = [];
+      for (const installed of installedMains.reverse()) {
+        try {
+          const removed = await this.ssh.execScript(installed.id, buildCoverAutoUninstallScript(), 30000, { allowNonZeroExit: true });
+          if (!removed.stdout.includes('CASCADE_COVER_AUTO_REMOVED=1')) {
+            rollbackErrors.push(`агент ${installed.label} не удалён`);
+          }
+        } catch (rollbackError) {
+          rollbackErrors.push(`агент ${installed.label}: ${safeError(rollbackError)}`);
+        }
+        try {
+          const agentId = installed.id === main.id ? undefined : `${cascade.id}-${installed.id}`;
+          await this.ssh.execScript(
+            aux.id,
+            buildCoverAutoAuxCleanupScript(cascade.id, agentId),
+            30000,
+            { allowNonZeroExit: true }
+          );
+        } catch (rollbackError) {
+          rollbackErrors.push(`AUX-ключ ${installed.label}: ${safeError(rollbackError)}`);
+        }
+      }
+      throw new Error(
+        `Не удалось установить агент на все MAIN: ${safeError(error)}. ` +
+        (rollbackErrors.length ? `Откат не подтверждён: ${rollbackErrors.join('; ')}` : 'Частично установленный агент удалён.')
+      );
+    }
     this.store.saveSettings({
       ...appSettings,
       autoFailoverAux: failoverEnabled,
@@ -3345,7 +4223,12 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
       autoCoverTarget: false,
       serverSideCoverAuto: true
     });
-    this.store.addEvent('success', 'Авто-замена cover target', `Агент установлен на MAIN: управляет cover target MAIN, SNI AUX и failover резервных AUX (подготовлено: ${standbyConfigs.length}). Проверка каждые ${intervalSec} с, без участия приложения.`);
+    const installedHosts = installedMains.map((item) => item.host).join(', ');
+    const multiNote = installedMains.length > 1 ? ` на всех активных MAIN (${installedHosts})` : '';
+    const failoverNote = multiMain
+      ? ' Cover target и SNI AUX синхронизируются между всеми MAIN.'
+      : ` failover резервных AUX (подготовлено: ${standbyConfigs.length}).`;
+    this.store.addEvent('success', 'Авто-замена cover target', `Агент установлен${multiNote}: управляет cover target и SNI AUX.${failoverNote} Проверка каждые ${intervalSec} с, без участия приложения.`);
     return this.getCoverAutoStatus();
   }
 
@@ -3354,27 +4237,56 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
     if (!cascade) throw new Error('Каскад не настроен.');
     const main = this.requireServer(cascade.mainServerId);
     const aux = this.store.getServer(cascade.auxServerId);
-    const result = await this.ssh.execScript(main.id, buildCoverAutoUninstallScript(), 30000);
-    if (!result.stdout.includes('CASCADE_COVER_AUTO_REMOVED=1')) {
-      throw new Error(`Удаление агента с MAIN не подтверждено: ${safeError(result.stderr || result.stdout || 'нет ответа')}`);
+    const parallelMains = await this.activeParallelMains(cascade);
+    const agentMains = [main, ...parallelMains];
+    const cleanupFailures: string[] = [];
+    let removedAgents = 0;
+    for (const server of agentMains) {
+      try {
+        const result = await this.ssh.execScript(server.id, buildCoverAutoUninstallScript(), 30000, { allowNonZeroExit: true });
+        if (!result.stdout.includes('CASCADE_COVER_AUTO_REMOVED=1')) {
+          cleanupFailures.push(`агент ${server.label} (${server.host}): ${safeError(result.stderr || result.stdout || 'нет ответа')}`);
+        } else {
+          removedAgents += 1;
+        }
+      } catch (error) {
+        cleanupFailures.push(`агент ${server.label} (${server.host}): ${safeError(error)}`);
+      }
     }
     const appSettings = this.store.getSettings();
     this.store.saveSettings({ ...appSettings, serverSideCoverAuto: false });
-    const cleanupTargets: ServerRecord[] = [];
-    if (aux) cleanupTargets.push(aux);
-    for (const server of this.store.listServers()) {
-      if (server.role !== 'aux-standby' || !server.hostKeyFingerprint) continue;
-      if (!cleanupTargets.some((item) => item.id === server.id)) cleanupTargets.push(server);
+
+    const cleanupJobs: Array<{ target: ServerRecord; agentId?: string }> = [];
+    if (parallelMains.length === 0) {
+      const cleanupTargets: ServerRecord[] = [];
+      if (aux) cleanupTargets.push(aux);
+      for (const server of this.store.listServers()) {
+        if (server.role !== 'aux-standby' || !server.hostKeyFingerprint) continue;
+        if (!cleanupTargets.some((item) => item.id === server.id)) cleanupTargets.push(server);
+      }
+      for (const target of cleanupTargets) cleanupJobs.push({ target });
+    } else if (aux) {
+      for (const server of agentMains) {
+        cleanupJobs.push({
+          target: aux,
+          agentId: server.id === main.id ? undefined : `${cascade.id}-${server.id}`
+        });
+      }
+      for (const server of this.store.listServers()) {
+        if (server.role !== 'aux-standby' || !server.hostKeyFingerprint) continue;
+        if (cleanupJobs.some((item) => item.target.id === server.id)) continue;
+        cleanupJobs.push({ target: server });
+      }
     }
-    const cleanupFailures: string[] = [];
     let cleanedCount = 0;
-    for (const target of cleanupTargets) {
+    for (const job of cleanupJobs) {
+      const target = job.target;
       if (!target.hostKeyFingerprint) continue;
       let cleanupError = '';
       try {
         const cleanup = await this.ssh.execScript(
           target.id,
-          buildCoverAutoAuxCleanupScript(cascade.id),
+          buildCoverAutoAuxCleanupScript(cascade.id, job.agentId),
           30000,
           { allowNonZeroExit: true }
         );
@@ -3389,12 +4301,12 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
       if (cleanupError) cleanupFailures.push(`${target.label} (${target.host}): ${cleanupError}`);
     }
     if (cleanupFailures.length) {
-      this.store.addEvent('warning', 'Авто-замена cover target', `Агент удалён с MAIN, но очистка ключа/помощника не подтверждена: ${cleanupFailures.join('; ')}`);
+      this.store.addEvent('warning', 'Авто-замена cover target', `Агент удалён не полностью, очистка требует проверки: ${cleanupFailures.join('; ')}`);
     }
     const allCleaned = cleanupFailures.length === 0;
     this.store.addEvent(allCleaned ? 'success' : 'warning', 'Авто-замена cover target', allCleaned
-      ? `Агент удалён с MAIN; доступ агента к AUX отозван (серверов очищено: ${cleanedCount}).`
-      : 'Агент удалён с MAIN; очистка доступа к AUX требует проверки.');
+      ? `Агент удалён с MAIN (агентов: ${removedAgents}); доступ агента к AUX отозван (серверов очищено: ${cleanedCount}).`
+      : 'Агент удалён не полностью; очистка доступа к AUX требует проверки.');
     return this.getCoverAutoStatus();
   }
 
@@ -3403,19 +4315,28 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
     const cascade = this.store.getCascade();
     const server = this.store.getServer(serverId);
     if (!cascade || !server || !server.hostKeyFingerprint) return false;
+    const parallelMains = await this.activeParallelMains(cascade).catch(() => [] as ServerRecord[]);
+    const agentIds: Array<string | undefined> = [undefined, ...parallelMains.map((item) => `${cascade.id}-${item.id}`)];
     let cleanupError = '';
-    try {
-      const cleanup = await this.ssh.execScript(
-        serverId,
-        buildCoverAutoAuxCleanupScript(cascade.id),
-        30000,
-        { allowNonZeroExit: true }
-      );
-      if (cleanup.stdout.includes('CASCADE_AUX_AGENT_CLEANED=1')) return true;
-      cleanupError = safeError(cleanup.stderr || cleanup.stdout || 'нет ответа');
-    } catch (error) {
-      cleanupError = safeError(error);
+    let okCount = 0;
+    for (const agentId of agentIds) {
+      try {
+        const cleanup = await this.ssh.execScript(
+          serverId,
+          buildCoverAutoAuxCleanupScript(cascade.id, agentId),
+          30000,
+          { allowNonZeroExit: true }
+        );
+        if (cleanup.stdout.includes('CASCADE_AUX_AGENT_CLEANED=1')) {
+          okCount += 1;
+        } else {
+          cleanupError = safeError(cleanup.stderr || cleanup.stdout || 'нет ответа');
+        }
+      } catch (error) {
+        cleanupError = safeError(error);
+      }
     }
+    if (okCount === agentIds.length) return true;
     this.store.addEvent('warning', 'Авто-замена cover target', `Не удалось очистить helper агента на ${server.label} (${server.host}): ${cleanupError}`);
     return false;
   }
@@ -3437,7 +4358,8 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
     if (!cascade) return empty;
     const main = this.store.getServer(cascade.mainServerId);
     if (!main || !main.hostKeyFingerprint) return empty;
-    const agentPaused = (this.coverAutoPause.get(main.id)?.depth ?? 0) > 0;
+    const agentMains = [main, ...(await this.activeParallelMains(cascade).catch(() => [] as ServerRecord[]))];
+    const agentPaused = agentMains.some((item) => (this.coverAutoPause.get(item.id)?.depth ?? 0) > 0);
     const result = await this.ssh.execScript(main.id, buildCoverAutoStatusScript(), 20000, { allowNonZeroExit: true });
     const active = (result.stdout.match(/^CASCADE_AGENT_ACTIVE=(\S+)$/m)?.[1] ?? 'inactive') === 'active';
     const installed = (result.stdout.match(/^CASCADE_AGENT_INSTALLED=(\d+)$/m)?.[1] ?? '0') === '1';
@@ -3619,17 +4541,16 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
   }
 
   /** Write the public domain into the 3x-ui inbound so panel-generated links use it. */
-  async syncClientShareAddress(hostOverride?: string): Promise<boolean> {
+  async syncClientShareAddress(hostOverride?: string, mainId?: string): Promise<boolean> {
     const cascade = this.store.getCascade();
     if (!cascade) return false;
-    const main = this.store.getServer(cascade.mainServerId);
+    const main = mainId ? this.store.getServer(mainId) : this.store.getServer(cascade.mainServerId);
     if (!main || !main.hostKeyFingerprint) return false;
+    if (main.role !== 'main' && main.role !== 'main-parallel') return false;
     const host = (hostOverride ?? main.publicHost ?? '').trim().toLowerCase();
-    const raw = await this.secrets.get(`${DEPLOY_SECRET_PREFIX}${cascade.id}`).catch(() => undefined);
-    if (!raw) return false;
     try {
-      const snapshot = JSON.parse(raw) as DeploymentSecrets;
-      if (!snapshot.deployInfo && !snapshot.mainStage) return false;
+      const { snapshot: stored } = await this.getMainSnapshotContext(cascade, main);
+      if (!stored.deployInfo && !stored.mainStage) return false;
     } catch { return false; }
     try {
       return await this.withMainPanelApi(async (api, snapshot) => {
@@ -3672,7 +4593,7 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
           throw new Error('3x-ui не подтвердила shareAddr/publicKey');
         }
         return true;
-      });
+      }, main.id);
     } catch (error) {
       this.store.addEvent('warning', 'Домен в ссылках 3x-ui', `Не удалось обновить share address клиентского inbound: ${safeError(error)}`);
       return false;
@@ -3720,10 +4641,16 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
     if (!cascade) return false;
     const main = this.store.getServer(cascade.mainServerId);
     if (!main) return false;
+    const mains = [main, ...(await this.activeParallelMains(cascade).catch(() => [] as ServerRecord[]))];
+    const paused: ServerRecord[] = [];
     try {
-      await this.acquireCoverAutoPause(main.id);
+      for (const item of mains) {
+        await this.acquireCoverAutoPause(item.id);
+        paused.push(item);
+      }
       return true;
     } catch {
+      for (const item of paused.reverse()) await this.releaseCoverAutoPause(item.id).catch(() => undefined);
       return false;
     }
   }
@@ -3733,7 +4660,8 @@ printf 'XRAY_SERVICE_USER=%s\n' "$service_user"`, 25000);
     if (!cascade) return;
     const main = this.store.getServer(cascade.mainServerId);
     if (!main) return;
-    await this.releaseCoverAutoPause(main.id);
+    const mains = [main, ...(await this.activeParallelMains(cascade).catch(() => [] as ServerRecord[]))];
+    for (const item of mains) await this.releaseCoverAutoPause(item.id);
   }
 
   /**
@@ -4095,7 +5023,7 @@ if [ -z "$xray_bin" ] && [ -x /usr/local/bin/xray ]; then xray_bin=/usr/local/bi
 if [ -z "$xray_bin" ]; then printf 'INSTALLED_XRAY_VERSION=none\\n'; exit 0; fi
 version_output="$("$xray_bin" version 2>/dev/null || true)"
 version="$(printf '%s\\n' "$version_output" | head -n 1 | grep -Eo 'v?[0-9]+\\.[0-9]+\\.[0-9]+' | head -n 1 | sed 's/^v//' || true)"
-printf 'INSTALLED_XRAY_VERSION=%s\\n' "\${version:-unknown}"`, 15000);
+printf 'INSTALLED_XRAY_VERSION=%s\\n' "\${version:-unknown}"`, 30000);
     const value = stdout.match(/^INSTALLED_XRAY_VERSION=([^\r\n]+)/m)?.[1]?.trim();
     if (!value || value === 'none') return null;
     if (value === 'unknown') throw new Error('Не удалось определить версию установленного Xray.');
@@ -4136,7 +5064,7 @@ for port in ${checkedPorts}; do
   elif grep -Eiq "allow.*[[:space:]]${'${port}'}(/(tcp|udp))?([[:space:]]|$)" <<< "$saved_rules"; then
     echo "PORT_ALREADY_ALLOWED=$port"
   fi
-done`, 15000);
+done`, 30000);
     if (/PORT_ALREADY_ALLOWED=/.test(stdout)) {
       throw new Error(`На MAIN уже существуют входящие UFW-разрешения для ${panelPublic ? 'клиентского' : 'клиентского или панельного'} порта. Stage 2 не будет удалять чужие правила автоматически. Проверьте firewall вручную.`);
     }
@@ -4155,13 +5083,13 @@ if ss -ltnH | awk '{print $4}' | grep -Eq '(:|\\])${clientPort}$'; then
 fi
 
 for port in ${checkedPorts}; do
-  if ufw status verbose | awk -v p="$port" '$1 == p || $1 == p \"/tcp\" || $1 == p \"/udp\" { if ($0 ~ /ALLOW IN/) found=1 } END { exit found ? 0 : 1 }'; then
+  if awk -v p="$port" '$1 == p || $1 == p "/tcp" || $1 == p "/udp" { if ($0 ~ /ALLOW IN/) found=1 } END { exit found ? 0 : 1 }' <<< "$status"; then
     echo "Unexpected inbound ALLOW rule for port $port before Stage 3" >&2
     exit 62
   fi
 done
 
-echo MAIN_STAGE_ISOLATION_OK`, 20000);
+echo MAIN_STAGE_ISOLATION_OK`, 60000);
     if (!stdout.includes('MAIN_STAGE_ISOLATION_OK')) {
       throw new Error('Не удалось подтвердить изоляцию MAIN: клиентский порт или порт панели доступен извне.');
     }
@@ -4174,7 +5102,7 @@ echo MAIN_STAGE_ISOLATION_OK`, 20000);
     const script = panelPublic
       ? `systemctl is-active --quiet x-ui; ss -ltnH | grep -E '(0\\.0\\.0\\.0|\\*|\\[::\\]):${panelPort}[[:space:]]' || { echo PANEL_NOT_PUBLIC=yes; exit 9; }; ufw status verbose | grep -E '${panelPort}(/tcp)?[[:space:]]+ALLOW IN' >/dev/null || { echo PANEL_UFW_CLOSED=yes; exit 10; }; ${subscriptionCheck} echo PANEL_PUBLIC_OK`
       : `systemctl is-active --quiet x-ui; ss -ltnH | grep -E '127\\.0\\.0\\.1:${panelPort}[[:space:]]'; if ss -ltnH | grep -E '(^|[[:space:]])(0\\.0\\.0\\.0|\\*|\\[::\\]):${panelPort}[[:space:]]' >/dev/null; then echo PANEL_PUBLIC=yes; exit 9; fi; ${subscriptionCheck} echo PANEL_PRIVATE=yes`;
-    const { stdout } = await this.ssh.exec(main.id, script, 15000);
+    const { stdout } = await this.ssh.exec(main.id, script, 30000);
     const marker = panelPublic ? 'PANEL_PUBLIC_OK' : 'PANEL_PRIVATE=yes';
     if (!stdout.includes(marker)) throw new Error(panelPublic
       ? 'Не удалось подтвердить публичный HTTPS-bind панели 3x-ui и разрешение порта в UFW.'
@@ -4295,7 +5223,7 @@ echo MAIN_STAGE_ISOLATION_OK`, 20000);
   private async resolvePeerIp(main: ServerRecord, aux: ServerRecord): Promise<string> {
     if (isIP(main.host)) return main.host;
     const host = main.host.replace(/[^a-zA-Z0-9.:-]/g, '');
-    const { stdout } = await this.ssh.exec(aux.id, `getent ahostsv4 ${shellQuote(host)} | awk 'NR==1 {print $1}'`, 12000);
+    const { stdout } = await this.ssh.exec(aux.id, `getent ahostsv4 ${shellQuote(host)} | awk 'NR==1 {print $1}'`, 30000);
     const ip = stdout.trim().split(/\s+/)[0] ?? '';
     if (!isIP(ip)) throw new Error(`Не удалось определить IP-адрес MAIN (${main.host}) с AUX. Firewall AUX не будет открыт без точного адреса.`);
     return ip;
@@ -4311,7 +5239,7 @@ echo MAIN_STAGE_ISOLATION_OK`, 20000);
 
   private async assertPortAvailable(serverId: string, report: Awaited<ReturnType<SshService['preflight']>>, port: number, label: string, allowedOwners: string[]): Promise<void> {
     if (!report.listeningPorts?.includes(String(port))) return;
-    const { stdout } = await this.ssh.exec(serverId, `ss -ltnp 'sport = :${port}' 2>/dev/null || true`, 12000);
+    const { stdout } = await this.ssh.exec(serverId, `ss -ltnp 'sport = :${port}' 2>/dev/null || true`, 30000);
     const owners = allowedOwners.some((owner) => stdout.toLowerCase().includes(owner));
     if (!owners) throw new Error(`${label} ${port} уже слушается неизвестным процессом. Автоматически останавливать стороннюю службу небезопасно.`);
   }

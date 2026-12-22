@@ -68,9 +68,13 @@ const api: CascadeApi = {
     coverAutoRollback: () => ipcRenderer.invoke('deploy:coverAutoRollback'),
     replaceMain: (newMainId, runHardening) =>
       ipcRenderer.invoke('deploy:replaceMain', { newMainId, runHardening }),
+    parallelMain: (serverId, runHardening) =>
+      ipcRenderer.invoke('deploy:parallelMain', { serverId, runHardening }),
+    syncParallelMainClients: (serverId) => ipcRenderer.invoke('deploy:syncParallelMainClients', { serverId }),
+    parallelMainInfo: (serverId) => ipcRenderer.invoke('deploy:parallelMainInfo', { serverId }),
     precheckAux: (newAuxId) => ipcRenderer.invoke('deploy:precheckAux', { newAuxId }),
     replaceAux: (newAuxId) => ipcRenderer.invoke('deploy:replaceAux', { newAuxId }),
-    exposePanel: () => ipcRenderer.invoke('deploy:exposePanel'),
+    exposePanel: (mainId) => ipcRenderer.invoke('deploy:exposePanel', mainId ? { mainId } : {}),
     onProgress: (listener) => {
       const handler = (_event: Electron.IpcRendererEvent, progress: Parameters<typeof listener>[0]) =>
         listener(progress);

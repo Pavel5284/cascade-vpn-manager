@@ -309,7 +309,7 @@ export class SshService {
       `printf "DISK_FREE_GIB=%s\\n" "$(df -Pk / | awk 'NR==2 {printf "%.1f", $4/1024/1024}')"`,
       'printf "SSH_PORTS=%s\\n" "$(ss -ltnH 2>/dev/null | awk \'{print $4}\' | sed -E \'s/.*:([0-9]+)$/\\1/\' | sort -nu | paste -sd, -)"',
       'printf "SYSTEMD=%s\\n" "$(command -v systemctl >/dev/null && echo yes || echo no)"',
-      'if command -v xray >/dev/null 2>&1 || test -x /usr/local/bin/xray; then echo XRAY=yes; else echo XRAY=no; fi',
+      'xray_source=none; if command -v xray >/dev/null 2>&1 || test -x /usr/local/bin/xray; then xray_source=system; fi; if compgen -G "/usr/local/x-ui/bin/xray-linux-*" >/dev/null 2>&1; then if [ "$xray_source" = none ]; then xray_source=3x-ui; else xray_source=system+3x-ui; fi; fi; if [ "$xray_source" = none ]; then echo XRAY=no; else echo XRAY=yes; fi; echo XRAY_SOURCE=$xray_source',
       'if command -v x-ui >/dev/null 2>&1 || test -x /usr/local/x-ui/x-ui; then echo XUI=yes; else echo XUI=no; fi',
       'printf "REBOOT=%s\\n" "$(test -f /var/run/reboot-required && echo yes || echo no)"',
       'printf "APT_LOCK=%s\\n" "$(fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 && echo busy || echo free)"'
@@ -359,7 +359,29 @@ export class SshService {
       { key: 'resources', label: 'Ресурсы', ok: resourceAssessment.ok ? (resourceWarning ? 'warning' : true) : false, value: `${cpuCount} vCPU · ${memoryMb} MiB RAM · ${diskDeviceGb > 0 ? `${diskDeviceGb} GB диск · root ${diskFsTotalGib} GiB` : `${diskFsTotalGib} GiB root FS`} · свободно ${diskFreeGb} GiB`, detail: resourceDetail },
       { key: 'swap', label: 'SWAP', ok: swapMb >= 512 ? true : 'warning', value: `${swapMb} MiB`, detail: swapMb >= 512 ? 'SWAP уже настроен; он не засчитывается как физическая RAM.' : 'Для VPS с 1 GiB RAM рекомендуется 1 GiB SWAP. Его можно создать прямо из приложения или автоматически при харденинге.' },
       { key: 'apt', label: 'Менеджер пакетов', ok: values.APT_LOCK === 'free' ? true : 'warning', value: values.APT_LOCK ?? 'неизвестно' },
-      { key: 'existing', label: 'Установленные компоненты', ok: 'warning', value: `Xray: ${values.XRAY === 'yes' ? 'найден' : 'нет'} · 3x-ui: ${values.XUI === 'yes' ? 'найдена' : 'нет'}`, detail: server.role === 'aux' ? 'Этап 1 сохраняет резервную копию текущего Xray-конфига, устанавливает закреплённую версию и не выполняет автоматическое понижение более новой версии.' : 'Этап 1 не меняет MAIN и не устанавливает 3x-ui. Работа с панелью MAIN будет отдельным подтверждаемым этапом 2.' },
+      {
+        key: 'existing',
+        label: 'Установленные компоненты',
+        ok: 'warning',
+        value: `Xray: ${
+          values.XRAY === 'yes'
+            ? values.XRAY_SOURCE === '3x-ui'
+              ? 'найден (в составе 3x-ui)'
+              : values.XRAY_SOURCE === 'system+3x-ui'
+                ? 'найден (системный и в составе 3x-ui)'
+                : 'найден'
+            : 'нет'
+        } · 3x-ui: ${values.XUI === 'yes' ? 'найдена' : 'нет'}`,
+        detail: server.role === 'aux'
+          ? 'Stage 1 AUX сохраняет резервную копию текущего Xray-конфига, устанавливает закреплённую версию и не выполняет автоматическое понижение более новой версии.'
+          : server.role === 'main-parallel'
+            ? values.XUI === 'yes'
+              ? 'Параллельный MAIN уже содержит 3x-ui и Xray из её состава. Повторное подключение не понижает версию и переиспользует данные панели из защищённого снапшота.'
+              : '3x-ui на параллельном MAIN ещё не установлена — её установит Stage 2 вместе с Xray из состава 3x-ui.'
+            : values.XUI === 'yes'
+              ? '3x-ui уже установлена. Stage 2 проверит совместимость версии и обновит конфигурацию только после подтверждения.'
+              : '3x-ui не установлена — Stage 2 установит панель и Xray из её состава.'
+      },
       { key: 'reboot', label: 'Перезагрузка', ok: values.REBOOT === 'yes' ? 'warning' : true, value: values.REBOOT === 'yes' ? 'требуется' : 'не требуется' }
     ];
     const blocking = checks.some((check) => check.ok === false);
@@ -389,10 +411,18 @@ export class SshService {
     return new Promise((resolve, reject) => {
       const client = new Client();
       let finished = false;
-      const timer = setTimeout(() => { if (!finished) { finished = true; client.end(); reject(new Error('Таймаут SSH-подключения. Проверьте адрес, порт и доступность сервера.')); } }, 15000);
+      let tcpConnected = false;
+      const timer = setTimeout(() => {
+        if (!finished) {
+          finished = true;
+          client.end();
+          reject(new Error(tcpConnected ? CONNECTED_NO_HANDSHAKE : 'Таймаут SSH-подключения. Проверьте адрес, порт и доступность сервера.'));
+        }
+      }, 15000);
       const finishError = (error: Error) => {
         if (finished) return;
-        finished = true; clearTimeout(timer); client.end(); reject(error);
+        finished = true; clearTimeout(timer); client.end();
+        reject(tcpConnected && /timed out while waiting for handshake/i.test(error.message) ? new Error(CONNECTED_NO_HANDSHAKE) : error);
       };
       const options: ConnectConfig = {
         host: server.host, port: server.sshPort, username: server.sshUser, password,
@@ -400,6 +430,9 @@ export class SshService {
         keepaliveInterval: 15000, keepaliveCountMax: 2,
         hostVerifier: (hash: string) => hash === expectedFingerprint
       };
+      // ssh2 emits 'connect' as soon as the TCP handshake succeeds, before SSH KEX.
+      // This distinguishes a filtered port from a reachable port whose sshd is hung.
+      client.on('connect', () => { tcpConnected = true; });
       client.on('ready', () => {
         if (finished) return;
         finished = true; clearTimeout(timer); resolve(client);
@@ -435,6 +468,9 @@ export class SshService {
   }
 }
 
+const CONNECTED_NO_HANDSHAKE =
+  'TCP-порт SSH доступен, но SSH handshake не завершился: sshd не отвечает (завис или перегружен) либо трафик перехватывает прокси/фильтр. Проверьте сервер через консоль провайдера.';
+
 function formatKnownHostsLine(host: string, port: number, key: Buffer): string {
   if (key.length < 4) throw new Error('Некорректный SSH host key.');
   const typeLength = key.readUInt32BE(0);
@@ -463,6 +499,7 @@ function friendlySshError(error: Error): string {
   // A panel/API failure already carries a specific diagnostic; do not rewrite it
   // as an SSH-authentication or SSH-port error.
   if (/3x-ui через SSH-туннель/i.test(raw)) return raw;
+  if (/^TCP-порт SSH доступен, но SSH handshake не завершился/i.test(raw)) return raw;
   if (/host denied|host key|fingerprint/i.test(raw)) return 'Отпечаток SSH host key не совпадает с сохранённым. Подключение заблокировано: проверьте изменение ключа у провайдера.';
   if (isAuthFailure(error)) return 'Не удалось войти по SSH: неверный пароль, вход root по паролю отключён провайдером или IP временно заблокирован fail2ban.';
   if (/timed? ?out|timeout/i.test(raw)) return 'Истекло время ожидания SSH. Проверьте IP, SSH-порт, firewall провайдера и доступность сервера.';

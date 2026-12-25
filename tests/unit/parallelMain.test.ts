@@ -676,7 +676,7 @@ describe('server-side agent on parallel MAINs', () => {
           stdout: [
             'CASCADE_AGENT_ACTIVE=active',
             'CASCADE_AGENT_INSTALLED=1',
-            'CASCADE_AGENT_VERSION=13',
+            'CASCADE_AGENT_VERSION=14',
             'CASCADE_AGENT_STATE_BEGIN',
             '{}',
             'CASCADE_AGENT_STATE_END',

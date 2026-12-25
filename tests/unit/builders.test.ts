@@ -606,7 +606,7 @@ describe('MAIN Stage 3 firewall and E2E builders', () => {
       intervalSec: 60,
     });
     expect(JSON.parse(config).candidates).toContain('www.microsoft.com');
-    expect(JSON.parse(config).agentVersion).toBe(13);
+    expect(JSON.parse(config).agentVersion).toBe(14);
     expect(JSON.parse(config)).toMatchObject({
       auxHost: '138.249.0.38',
       auxPort: 443,
@@ -798,6 +798,9 @@ echo CASCADE_AGENT_STATE_END`);
     expect(generatedAgent).toContain('aux_get_shared_target');
     expect(generatedAgent).toContain('aux_set_shared_target');
     expect(generatedAgent).toContain('shared cover target sync');
+    expect(generatedAgent).toContain('Continue with the next pool candidate');
+    expect(generatedAgent).toContain('is unreachable too; keeping last reachable target');
+    expect(generatedAgent).not.toContain('            current = candidate\n            break');
     expect(() => buildCoverAutoAuxSetupScript({ cascadeId: 'bad id; rm -rf /', publicKey: `ssh-ed25519 ${'A'.repeat(68)}`, helperScript: helper })).toThrow(/ID каскада/);
     expect(() => buildCoverAutoAuxSetupScript({ cascadeId, publicKey: 'not-a-key', helperScript: helper })).toThrow(/публичный ключ/);
 

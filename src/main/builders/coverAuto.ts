@@ -40,7 +40,7 @@ export const COVER_AUTO_DIR = '/root/.cascade-manager/cover-auto';
 export const COVER_AUTO_SERVICE = 'cascade-cover-auto.service';
 export const COVER_AUTO_AUX_HELPER_PATH = `${COVER_AUTO_DIR}/aux-control.py`;
 /** Bump when agent.py/probe.sh/config contract changes; the app auto-updates installed agents. */
-export const COVER_AUTO_AGENT_VERSION = 13;
+export const COVER_AUTO_AGENT_VERSION = 14;
 
 /** Server-side copy of the operator's SNI pool. The agent re-reads it every cycle. */
 export function buildCoverPoolBody(candidates: string[]): string {
@@ -1354,7 +1354,8 @@ def cycle():
     except Exception:
         pass
 
-    # 1. If the MAIN cover target itself is unreachable, try the first reachable pool candidate.
+    # 1. If the MAIN cover target itself is unreachable, try every reachable
+    # pool candidate in order instead of giving up after the first one.
     if not probe_ok(current):
         for candidate in CANDIDATES:
             if candidate == current:
@@ -1382,7 +1383,8 @@ def cycle():
                 return
             log_event("result", previous, candidate, False, "E2E still failing after switch (check AUX link SNI/target): " + switch_detail)
             current = candidate
-            break
+            # Continue with the next pool candidate: a reachable TLS target may
+            # still be rejected by the client E2E path for REALITY reasons.
 
     # 2. Distinguish SNI/target problems from a real AUX outage before changing anything.
     aux_actual = ""
@@ -1519,17 +1521,25 @@ def cycle():
         log_skip(current, "AUX is unavailable, but automatic AUX failover is disabled: " + last_detail, "aux")
 
     if current != original:
-        try:
-            old = set_target(CFG, original)
-            log_event("rollback", old, original, False, "no candidate restored E2E; original target restored: " + last_detail)
+        if probe_ok(original):
             try:
-                aux_set_shared_target(original, aux_active)
-            except Exception:
-                pass
-        except Exception as exc:
-            log_event("skip", current, original, None, "original target rollback failed: " + str(exc)[:160])
-            PANEL = None
-        save_state({"currentTarget": original, "originalTarget": original, "lastFailureAt": int(time.time())})
+                old = set_target(CFG, original)
+                log_event("rollback", old, original, False, "no candidate restored E2E; original target restored: " + last_detail)
+                try:
+                    aux_set_shared_target(original, aux_active)
+                except Exception:
+                    pass
+            except Exception as exc:
+                log_event("skip", current, original, None, "original target rollback failed: " + str(exc)[:160])
+                PANEL = None
+            save_state({"currentTarget": original, "originalTarget": original, "lastFailureAt": int(time.time())})
+            return
+        log_skip(current, "original target " + original + " is unreachable too; keeping last reachable target: " + last_detail)
+        try:
+            aux_set_shared_target(current, aux_active)
+        except Exception:
+            pass
+        save_state({"currentTarget": current, "originalTarget": original, "lastFailureAt": int(time.time())})
         return
     log_skip(original, "no candidate restored E2E; target unchanged: " + last_detail)
     save_state({"currentTarget": original, "originalTarget": original, "lastFailureAt": int(time.time())})
